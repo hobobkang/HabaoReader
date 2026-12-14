@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kang.watermelonreader"
-    android:versionCode="42"
+    android:versionCode="43"
     android:versionName="1.27">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <!-- Optional: lets the system-brightness / Settings.System front-light

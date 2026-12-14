@@ -81,11 +81,22 @@ public final class CoverExtractor {
         byte[] buf = new byte[8192];
         while ((e = zis.getNextEntry()) != null) {
             if (e.isDirectory()) continue;
+            String name = EpubParser.normalize(e.getName());
+            String lower = name.toLowerCase(Locale.ROOT);
+            // Only container/opf/xhtml/image/fb2 entries can hold
+            // a cover; skip chapter bodies instead of inflating
+            // the whole book into memory per cover.
+            boolean keep = lower.endsWith(".xml")
+                    || lower.endsWith(".opf")
+                    || lower.endsWith(".xhtml")
+                    || lower.endsWith(".html")
+                    || lower.endsWith(".fb2")
+                    || BookFormats.isImageName(name);
+            if (!keep) continue;
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             int n;
             while ((n = zis.read(buf)) > 0) bos.write(buf, 0, n);
-            entries.put(EpubParser.normalize(e.getName()),
-                    bos.toByteArray());
+            entries.put(name, bos.toByteArray());
         }
         zis.close();
         return entries;

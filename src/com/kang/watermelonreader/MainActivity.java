@@ -116,7 +116,7 @@ public class MainActivity extends Activity {
     private ScrollView libraryScroll;
     private int pendingLibraryScrollY = -1;
     private final java.util.concurrent.ExecutorService coverExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor();
+            java.util.concurrent.Executors.newFixedThreadPool(3);
     // Safe startup (v1.26): previous launch died before reaching
     // a stable point, so this launch skips auto scan/sync/cover
     // loading until the user chooses how to proceed (CrashLog).
@@ -124,6 +124,7 @@ public class MainActivity extends Activity {
     private boolean startupStableMarked = false;
     private long lastScanBatchRefreshAt = 0;
     private Bitmap coverPlaceholder;
+    private volatile int coverGeneration;
     // Floating quick button position as fractions of its travel range
     // (-1 = never moved, use default corner); survives rotation.
     private float floatBtnXFrac = -1f, floatBtnYFrac = -1f;
@@ -1620,6 +1621,7 @@ public class MainActivity extends Activity {
 
     private void buildCoverGrid(LinearLayout root,
                                 List<LibraryItem> items) {
+        coverGeneration++; // stale queued covers skip instantly
         float widthDp = getResources().getDisplayMetrics().widthPixels
                 / getResources().getDisplayMetrics().density;
         int cols = Math.max(2, Math.min(6, (int) (widthDp / 140)));
@@ -1650,6 +1652,10 @@ public class MainActivity extends Activity {
             }
             ImageView cover = new ImageView(this);
             cover.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            // Some tablets render RGB_565 bitmaps blank under
+            // hardware acceleration; software layer fixes it
+            // without giving up the halved cover memory.
+            cover.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
             android.graphics.drawable.GradientDrawable border =
                     new android.graphics.drawable.GradientDrawable();
             border.setColor(Color.WHITE);
@@ -1700,9 +1706,21 @@ public class MainActivity extends Activity {
         // the ImageViews and OOM-crashes e-ink devices. The drawn
         // text cover is only made when a book has no real cover.
         if (coverPlaceholder == null) {
-            coverPlaceholder = Bitmap.createBitmap(2, 3,
+            coverPlaceholder = Bitmap.createBitmap(180, 252,
                     Bitmap.Config.RGB_565);
             coverPlaceholder.eraseColor(Color.WHITE);
+            android.graphics.Canvas pc =
+                    new android.graphics.Canvas(coverPlaceholder);
+            android.graphics.Paint pp = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            pp.setColor(Color.rgb(128, 128, 128));
+            pp.setStyle(android.graphics.Paint.Style.STROKE);
+            pp.setStrokeWidth(3);
+            pc.drawRect(5, 5, 175, 247, pp);
+            pp.setStyle(android.graphics.Paint.Style.FILL);
+            pp.setTextAlign(android.graphics.Paint.Align.CENTER);
+            pp.setTextSize(28);
+            pc.drawText("載入中", 90, 135, pp);
         }
         view.setImageBitmap(coverPlaceholder);
         if (safeMode) return; // safe startup: no cover loading
@@ -1710,9 +1728,11 @@ public class MainActivity extends Activity {
             view.setImageBitmap(textCoverBitmap(b));
             return; // cloud-only: text cover + 未下載
         }
+        final int gen = coverGeneration;
         coverExecutor.execute(() -> {
-            // Shelf rebuilt since queueing: this view is stale,
-            // skip the extraction instead of piling up work.
+            // Shelf rebuilt since queueing: skip stale work.
+            // (Tag check alone never fires: old views keep tag.)
+            if (gen != coverGeneration) return;
             if (!key.equals(view.getTag())) return;
             Bitmap bmp;
             try {
@@ -1723,7 +1743,8 @@ public class MainActivity extends Activity {
             final Bitmap result = bmp != null ? bmp
                     : textCoverBitmap(b);
             runOnUiThread(() -> {
-                if (key.equals(view.getTag()))
+                if (gen == coverGeneration
+                        && key.equals(view.getTag()))
                     view.setImageBitmap(result);
             });
         });
