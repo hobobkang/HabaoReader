@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.kang.watermelonreader"
+    android:versionCode="42"
+    android:versionName="1.27">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <!-- Optional: lets the system-brightness / Settings.System front-light
+         pathways be written if the user grants it (all devices, incl. Pubook).
+         The app works without it (sysfs/window/overlay fallbacks). -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <!-- Let the sync setup check whether the cloud apps are installed. -->
+    <queries>
+        <package android:name="com.google.android.apps.docs" />
+        <package android:name="com.dropbox.android" />
+        <package android:name="com.microsoft.skydrive" />
+    </queries>
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:allowBackup="true"
+        android:supportsRtl="true">
+        <activity
+            android:name=".MainActivity"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

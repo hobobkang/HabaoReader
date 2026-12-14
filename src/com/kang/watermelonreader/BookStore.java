@@ -1,0 +1,491 @@
+package com.kang.watermelonreader;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+/** Local book list + reading progress, stored as JSON in SharedPreferences. */
+public class BookStore {
+    public static class Book {
+        public String id = "";
+        public String uri = "";       // SAF uri, device-local
+        public String title = "";
+        public String format = "";    // epub/pdf/txt/mobi/fb2/cbz/... (BookFormats)
+        public long size = 0;
+        public int offset = 0;        // text mode char offset
+        public int pdfPage = 0;       // pdf original mode page
+        public int pdfTotal = 0;
+        public int textLen = 0;
+        public boolean pdfReflow = false;
+        public int pdfDirection = 0;   // 0 auto, 1 vertical, 2 horizontal (original layout)
+        public int pdfDetected = 0;    // 0 unknown, 1 vertical, 2 horizontal
+        public long updatedAt = 0;
+        // v1.6 cross-device identity: id becomes the content SHA-256 once
+        // computed; the pre-v1.6 title+size id is kept in legacyId so old
+        // local/cloud progress still matches (see SyncCore).
+        public String hash = "";
+        public String legacyId = "";
+        public String cloudFile = ""; // file name in the cloud books folder
+        // Manual bookshelf override ("" auto / "book" / "comic")
+        // + when it was set; synced via the progress JSON.
+        public String shelf = "";
+        public long shelfUpdatedAt = 0;
+        // Parent folder name where the file was found when
+        // scanned/imported ("" if unknown). Episode-only comic
+        // titles (第18卷) take their series name from this;
+        // synced via the progress JSON so downloaded copies
+        // group into the same series (ComicSeries).
+        public String sourceFolder = "";
+        // When the book first joined THIS device's library
+        // (加入時間 sort). Device-local: deliberately not in
+        // SyncCore.Record, so sync never rewrites it; 0 for
+        // books added before the field existed (sort falls
+        // back to updatedAt, see LibrarySort).
+        public long addedAt = 0;
+
+        public double percent() {
+            // v1.12: one definition for display, footer and sync
+            // merge (ProgressCore), so the same stored position
+            // shows the same percentage on every device/mode.
+            return ProgressCore.percent(format, pdfReflow, offset,
+                    textLen, pdfPage, pdfTotal);
+        }
+
+        public JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("id", id); o.put("uri", uri); o.put("title", title);
+            o.put("format", format); o.put("size", size);
+            o.put("offset", offset); o.put("pdfPage", pdfPage);
+            o.put("pdfTotal", pdfTotal); o.put("textLen", textLen);
+            o.put("pdfReflow", pdfReflow); o.put("updatedAt", updatedAt);
+            o.put("pdfDirection", pdfDirection); o.put("pdfDetected", pdfDetected);
+            o.put("hash", hash); o.put("legacyId", legacyId);
+            o.put("cloudFile", cloudFile);
+            o.put("shelf", shelf);
+            o.put("shelfUpdatedAt", shelfUpdatedAt);
+            o.put("sourceFolder", sourceFolder);
+            o.put("addedAt", addedAt);
+            o.put("percent", percent());
+            return o;
+        }
+
+        public static Book fromJson(JSONObject o) {
+            Book b = new Book();
+            b.id = o.optString("id"); b.uri = o.optString("uri");
+            b.title = o.optString("title"); b.format = o.optString("format");
+            b.size = o.optLong("size"); b.offset = o.optInt("offset");
+            b.pdfPage = o.optInt("pdfPage"); b.pdfTotal = o.optInt("pdfTotal");
+            b.textLen = o.optInt("textLen"); b.pdfReflow = o.optBoolean("pdfReflow");
+            b.updatedAt = o.optLong("updatedAt");
+            b.pdfDirection = o.optInt("pdfDirection"); b.pdfDetected = o.optInt("pdfDetected");
+            b.hash = o.optString("hash"); b.legacyId = o.optString("legacyId");
+            b.cloudFile = o.optString("cloudFile");
+            b.shelf = o.optString("shelf");
+            b.shelfUpdatedAt = o.optLong("shelfUpdatedAt");
+            b.sourceFolder = o.optString("sourceFolder");
+            b.addedAt = o.optLong("addedAt");
+            if (b.hash.isEmpty() && SyncCore.isHashId(b.id)) b.hash = b.id;
+            return b;
+        }
+
+        public SyncCore.Record toRecord() {
+            SyncCore.Record r = new SyncCore.Record();
+            r.id = id; r.hash = hash; r.legacyId = legacyId;
+            r.title = title; r.format = format; r.size = size;
+            r.offset = offset; r.pdfPage = pdfPage; r.pdfTotal = pdfTotal;
+            r.textLen = textLen; r.pdfReflow = pdfReflow;
+            r.pdfDirection = pdfDirection; r.pdfDetected = pdfDetected;
+            r.updatedAt = updatedAt; r.cloudFile = cloudFile;
+            r.shelf = shelf; r.shelfUpdatedAt = shelfUpdatedAt;
+            r.sourceFolder = sourceFolder;
+            r.hasLocalFile = uri != null && !uri.isEmpty();
+            return r;
+        }
+
+        /** Copy sync-relevant fields back from a merged record (uri kept). */
+        public void applyRecord(SyncCore.Record r) {
+            id = r.id; hash = r.hash; legacyId = r.legacyId;
+            title = r.title; format = r.format; size = r.size;
+            offset = r.offset; pdfPage = r.pdfPage; pdfTotal = r.pdfTotal;
+            textLen = r.textLen; pdfReflow = r.pdfReflow;
+            pdfDirection = r.pdfDirection; pdfDetected = r.pdfDetected;
+            updatedAt = r.updatedAt; cloudFile = r.cloudFile;
+            shelf = r.shelf; shelfUpdatedAt = r.shelfUpdatedAt;
+            sourceFolder = r.sourceFolder;
+        }
+
+        public static Book fromRecord(SyncCore.Record r, String uri) {
+            Book b = new Book();
+            b.applyRecord(r);
+            b.uri = uri == null ? "" : uri;
+            return b;
+        }
+    }
+
+    private final SharedPreferences prefs;
+    private final Context appContext;
+    /** Set when a stored JSON blob was corrupt and quarantined;
+     *  MainActivity surfaces it once so the user knows some
+     *  records were rebuilt instead of silently vanishing. */
+    public volatile String quarantineNote = "";
+
+    public BookStore(Context ctx) {
+        appContext = ctx.getApplicationContext();
+        prefs = ctx.getSharedPreferences("books", Context.MODE_PRIVATE);
+    }
+
+    /**
+     * Corrupt-data quarantine: a stored JSON blob that no
+     * longer parses (interrupted write, damaged state behind
+     * Kang's startup crash loop) is backed up verbatim under
+     * files/quarantine/ and the key reset to an empty array,
+     * so the app rebuilds instead of crash-looping or letting
+     * the next save silently overwrite the only copy. Library
+     * paths/settings live in other preference files and are
+     * untouched; books reappear on the next folder scan.
+     */
+    private void quarantine(String key, String raw, String what) {
+        try {
+            File dir = new File(appContext.getFilesDir(),
+                    "quarantine");
+            if (!dir.exists()) dir.mkdirs();
+            String stamp = new SimpleDateFormat(
+                    "yyyyMMdd-HHmmss", Locale.TAIWAN)
+                    .format(new Date());
+            File backup = new File(dir,
+                    key + "-" + stamp + ".json");
+            try (FileOutputStream os =
+                    new FileOutputStream(backup)) {
+                os.write(raw.getBytes(StandardCharsets.UTF_8));
+            }
+            quarantineNote = what + "資料損壞，已備份隔離（"
+                    + backup.getName() + "）並重建；"
+                    + "書庫路徑與設定保留，重新掃描後書會回來。";
+        } catch (Exception ignored) {
+            quarantineNote = what + "資料損壞，已重建；"
+                    + "書庫路徑與設定保留。";
+        }
+        prefs.edit().putString(key, "[]").commit();
+    }
+
+    /** Parse a stored JSON array; null (after quarantining)
+     *  when the blob itself is corrupt. Individual bad
+     *  entries are skipped by callers, not fatal. */
+    private JSONArray loadArray(String key, String what) {
+        String raw;
+        try {
+            raw = prefs.getString(key, "[]");
+        } catch (ClassCastException e) {
+            quarantine(key, "(type mismatch)", what);
+            return null;
+        }
+        if (raw == null || raw.isEmpty()) return new JSONArray();
+        try {
+            return new JSONArray(raw);
+        } catch (Exception e) {
+            quarantine(key, raw, what);
+            return null;
+        }
+    }
+
+    /** Pre-v1.6 id (title+size). New books get a content-hash id once
+     *  hashed; this remains for legacy matching/migration. */
+    public static String makeId(String title, long size) {
+        return SyncCore.legacyId(title, size);
+    }
+
+    public synchronized List<Book> load() {
+        List<Book> list = new ArrayList<>();
+        JSONArray arr = loadArray("list", "書庫");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    list.add(Book.fromJson(arr.getJSONObject(i)));
+                } catch (Exception ignored) {
+                    // One bad record must not lose the library.
+                }
+            }
+        }
+        return converge(list);
+    }
+
+    /**
+     * Display/record convergence (v1.11): the same book can exist as
+     * an original-library scan record, a downloaded record and a
+     * legacy progress record. Every reader of the library (display,
+     * sync, saveProgress) must see ONE record per book carrying the
+     * merged progress, or the library can show a stale duplicate
+     * while sync merged into another copy. Uri: prefer a usable
+     * local file link from any copy.
+     */
+    static List<Book> converge(List<Book> list) {
+        if (list.size() < 2) return list;
+        List<SyncCore.Record> records = new ArrayList<>();
+        for (Book b : list) records.add(b.toRecord());
+        List<SyncCore.Record> merged = SyncCore.dedupe(records);
+        if (merged.size() == list.size()) return list;
+        List<Book> out = new ArrayList<>();
+        for (SyncCore.Record r : merged) {
+            String uri = "";
+            long addedAt = 0;
+            for (Book b : list) {
+                if (!SyncCore.sameBook(r, b.toRecord())) continue;
+                if (uri.isEmpty() && !b.uri.isEmpty()) uri = b.uri;
+                // Earliest known join time across the copies.
+                if (b.addedAt > 0 && (addedAt == 0
+                        || b.addedAt < addedAt))
+                    addedAt = b.addedAt;
+            }
+            Book mergedBook = Book.fromRecord(r, uri);
+            mergedBook.addedAt = addedAt;
+            out.add(mergedBook);
+        }
+        out.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
+        return out;
+    }
+
+    public synchronized void save(List<Book> list) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Book b : list) arr.put(b.toJson());
+            prefs.edit().putString("list", arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    public synchronized Book find(String id) {
+        for (Book b : load()) if (b.id.equals(id)) return b;
+        return null;
+    }
+
+    // ---------- deletion tombstones ----------
+    // Persisted separately from the book list so a deleted book
+    // stays deleted across restarts, original-library scans and
+    // syncs until the user manually re-imports it (restoredAt).
+
+    public static org.json.JSONObject tombstoneToJson(
+            SyncCore.Tombstone t) throws Exception {
+        org.json.JSONObject o = new org.json.JSONObject();
+        o.put("hash", t.hash); o.put("legacyId", t.legacyId);
+        o.put("title", t.title); o.put("format", t.format);
+        o.put("size", t.size); o.put("cloudFile", t.cloudFile);
+        o.put("shelf", t.shelf);
+        o.put("shelfUpdatedAt", t.shelfUpdatedAt);
+        o.put("deletedAt", t.deletedAt); o.put("restoredAt", t.restoredAt);
+        return o;
+    }
+
+    public static SyncCore.Tombstone tombstoneFromJson(
+            org.json.JSONObject o) {
+        SyncCore.Tombstone t = new SyncCore.Tombstone();
+        t.hash = o.optString("hash"); t.legacyId = o.optString("legacyId");
+        t.title = o.optString("title"); t.format = o.optString("format");
+        t.size = o.optLong("size"); t.cloudFile = o.optString("cloudFile");
+        t.shelf = o.optString("shelf");
+        t.shelfUpdatedAt = o.optLong("shelfUpdatedAt");
+        t.deletedAt = o.optLong("deletedAt");
+        t.restoredAt = o.optLong("restoredAt");
+        return t;
+    }
+
+    public synchronized List<SyncCore.Tombstone> loadTombstones() {
+        List<SyncCore.Tombstone> list = new ArrayList<>();
+        JSONArray arr = loadArray("tombstones", "刪除記錄");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    list.add(tombstoneFromJson(
+                            arr.getJSONObject(i)));
+                } catch (Exception ignored) {}
+            }
+        }
+        return SyncCore.mergeTombstones(list);
+    }
+
+    public synchronized void saveTombstones(
+            List<SyncCore.Tombstone> list) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (SyncCore.Tombstone t : SyncCore.mergeTombstones(list))
+                arr.put(tombstoneToJson(t));
+            prefs.edit().putString("tombstones", arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    /** Record a deliberate deletion (merges with any existing
+     *  tombstone/restore markers for the same book). */
+    public synchronized void addTombstone(SyncCore.Tombstone t) {
+        List<SyncCore.Tombstone> list = loadTombstones();
+        list.add(t);
+        saveTombstones(list);
+    }
+
+    /** Batch version for multi-select delete: one load/save. */
+    public synchronized void addTombstones(
+            List<SyncCore.Tombstone> tombs) {
+        if (tombs == null || tombs.isEmpty()) return;
+        List<SyncCore.Tombstone> list = loadTombstones();
+        list.addAll(tombs);
+        saveTombstones(list);
+    }
+
+    /** Manual re-import revives a deleted book: stamp restoredAt
+     *  so the revival propagates and beats older tombstones held
+     *  by other devices. No-op when the book was never deleted. */
+    public synchronized void restoreTombstone(SyncCore.Record r,
+                                              long now) {
+        List<SyncCore.Tombstone> list = loadTombstones();
+        boolean changed = false;
+        for (SyncCore.Tombstone t : list) {
+            if (SyncCore.tombstoneMatches(t, r)
+                    && t.restoredAt < now) {
+                t.restoredAt = now;
+                if (t.hash.isEmpty() && !r.hash.isEmpty())
+                    t.hash = r.hash;
+                changed = true;
+            }
+        }
+        if (changed) saveTombstones(list);
+    }
+
+    public synchronized boolean isTombstoned(SyncCore.Record r) {
+        return SyncCore.effectiveTombstone(loadTombstones(), r) != null;
+    }
+
+    public synchronized void upsert(Book book) {
+        // Anti-resurrection: a tombstoned book must not re-enter
+        // the library via a stale reader session, scan or sync.
+        // Manual re-import clears the tombstone first
+        // (restoreTombstone), so it is unaffected.
+        if (isTombstoned(book.toRecord())) return;
+        List<Book> list = load();
+        // v1.10: converge duplicates of the same book (hash record +
+        // legacy record + downloaded record) into this one entry, so
+        // the library never lists the same book twice and sync counts
+        // stay stable. Identity evidence is SyncCore.sameBook.
+        SyncCore.Record mine = book.toRecord();
+        List<Book> kept = new ArrayList<>();
+        boolean matched = false;
+        for (Book b : list) {
+            if (b.id.equals(book.id)
+                    || SyncCore.sameBook(mine, b.toRecord())) {
+                matched = true;
+                // Join time is the earliest known; a progress
+                // save must never restamp it.
+                if (b.addedAt > 0 && (book.addedAt == 0
+                        || b.addedAt < book.addedAt))
+                    book.addedAt = b.addedAt;
+                if (book.uri.isEmpty() && !b.uri.isEmpty())
+                    book.uri = b.uri; // keep a usable local file link
+                if (book.cloudFile.isEmpty()) book.cloudFile = b.cloudFile;
+                if (book.legacyId.isEmpty()) book.legacyId = b.legacyId;
+                if (book.hash.isEmpty()) book.hash = b.hash;
+                // Manual shelf survives re-import/scan upserts:
+                // newest manual move wins.
+                if (!b.shelf.isEmpty()
+                        && b.shelfUpdatedAt > book.shelfUpdatedAt) {
+                    book.shelf = b.shelf;
+                    book.shelfUpdatedAt = b.shelfUpdatedAt;
+                }
+                // A re-open/scan copy without folder info must
+                // not erase the recorded source folder.
+                if (book.sourceFolder.isEmpty())
+                    book.sourceFolder = b.sourceFolder;
+                continue;
+            }
+            kept.add(b);
+        }
+        // Truly new to this library: stamp the join time.
+        // Existing books keep theirs (or 0 = pre-field, sort
+        // falls back to updatedAt).
+        if (!matched && book.addedAt == 0)
+            book.addedAt = System.currentTimeMillis();
+        kept.add(0, book);
+        list = kept;
+        // Most recently updated first.
+        list.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
+        save(list);
+    }
+
+    // ---------- bookmarks / highlights (v1.21) ----------
+    // Stored separately from the book list; merged by UUID with
+    // deletion tombstones (Annotations.merge) and synced inside
+    // each device's progress JSON ("annotations" array). Older
+    // versions ignore the extra field, and because every device
+    // writes only its own file, union merge preserves them.
+
+    public static JSONObject annotationToJson(Annotations.Entry e)
+            throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("id", e.id); o.put("kind", e.kind);
+        o.put("hash", e.hash); o.put("legacyId", e.legacyId);
+        o.put("title", e.title); o.put("format", e.format);
+        o.put("size", e.size); o.put("shelf", e.shelf);
+        o.put("offset", e.offset); o.put("endOffset", e.endOffset);
+        o.put("pdfPage", e.pdfPage); o.put("pdfTotal", e.pdfTotal);
+        o.put("textLen", e.textLen);
+        o.put("quote", e.quote); o.put("color", e.color);
+        o.put("style", e.style);
+        o.put("createdAt", e.createdAt); o.put("updatedAt", e.updatedAt);
+        o.put("deletedAt", e.deletedAt);
+        return o;
+    }
+
+    public static Annotations.Entry annotationFromJson(JSONObject o) {
+        Annotations.Entry e = new Annotations.Entry();
+        e.id = o.optString("id"); e.kind = o.optString("kind",
+                Annotations.KIND_BOOKMARK);
+        e.hash = o.optString("hash"); e.legacyId = o.optString("legacyId");
+        e.title = o.optString("title"); e.format = o.optString("format");
+        e.size = o.optLong("size"); e.shelf = o.optString("shelf");
+        e.offset = o.optInt("offset"); e.endOffset = o.optInt("endOffset");
+        e.pdfPage = o.optInt("pdfPage", -1);
+        e.pdfTotal = o.optInt("pdfTotal"); e.textLen = o.optInt("textLen");
+        e.quote = o.optString("quote");
+        e.color = o.optString("color", Annotations.COLOR_YELLOW);
+        e.style = o.optString("style");
+        e.createdAt = o.optLong("createdAt");
+        e.updatedAt = o.optLong("updatedAt");
+        e.deletedAt = o.optLong("deletedAt");
+        return e;
+    }
+
+    public synchronized List<Annotations.Entry> loadAnnotations() {
+        List<Annotations.Entry> list = new ArrayList<>();
+        JSONArray arr = loadArray("annotations", "書籤／畫線");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    list.add(annotationFromJson(
+                            arr.getJSONObject(i)));
+                } catch (Exception ignored) {}
+            }
+        }
+        return Annotations.merge(list);
+    }
+
+    public synchronized void saveAnnotations(
+            List<Annotations.Entry> list) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Annotations.Entry e : Annotations.merge(list))
+                arr.put(annotationToJson(e));
+            prefs.edit().putString("annotations", arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    /** Add or update one annotation (merge keeps tombstones). */
+    public synchronized void upsertAnnotation(Annotations.Entry e) {
+        List<Annotations.Entry> list = loadAnnotations();
+        list.add(e);
+        saveAnnotations(list);
+    }
+}

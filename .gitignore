@@ -1,0 +1,20 @@
+# Signing key — never publish
+debug.keystore
+*.keystore
+*.jks
+# Build output / APKs (Releases only)
+build/
+*.apk
+*.apk.idsig
+# Internal dev log & prep notes (personal)
+DEVLOG.md
+github-prep/
+# Personal files
+*.epub
+*.pdf
+*.mobi
+*.azw3
+*.cbz
+*.cbr
+local.properties
+android-toolchain/

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"
+             xmlns:l="http://www.w3.org/1999/xlink">
+<description><title-info><book-title>FB2 測試書</book-title></title-info></description>
+<body>
+<section><title><p>第一章</p></title>
+<p>這是 FB2 第一段。</p>
+<image l:href="#cover.png"/>
+<p>圖片之後的段落。</p>
+</section>
+</body>
+<binary id="cover.png" content-type="image/png">iVBORw0KGgoAAAANSUhEUgAAADwAAABQCAIAAADKqIEEAAAAbklEQVR4nO3OQQ3AIAAAMUAI/qUgCw97HFnSKug8e4+/Wa8DX0hXpCvSFemKdEW6Il2RrkhXpCvSFemKdEW6Il2RrkhXpCvSFemKdEW6Il2RrkhXpCvSFemKdEW6Il2RrkhXpCvSFemKdEW6Il25WtcBpHJNv/wAAAAASUVORK5CYII=</binary>
+</FictionBook>
