@@ -1353,10 +1353,11 @@ public class SyncManager {
         final List<BookStore.Book> books = new ArrayList<>();
         final List<SyncCore.Tombstone> tombstones = new ArrayList<>();
         final List<Annotations.Entry> annotations = new ArrayList<>();
+        final List<ReadingStats.Entry> stats = new ArrayList<>();
         String fingerprint = "";
         boolean isEmpty() {
             return books.isEmpty() && tombstones.isEmpty()
-                    && annotations.isEmpty();
+                    && annotations.isEmpty() && stats.isEmpty();
         }
     }
 
@@ -1377,10 +1378,16 @@ public class SyncManager {
             if (!excludeComics
                     || !SyncCore.isComicAnnotation(e, records))
                 ws.annotations.add(e);
+        // Reading stats ride along; comic-shelf entries obey
+        // 漫畫完全不同步 like comic progress/bookmarks.
+        for (ReadingStats.Entry e : store.loadStats())
+            if (!excludeComics || !ReadingStats.isComic(e))
+                ws.stats.add(e);
         List<SyncCore.Record> writeRecords = new ArrayList<>();
         for (BookStore.Book b : ws.books) writeRecords.add(b.toRecord());
         ws.fingerprint = SyncCore.progressStateFingerprint(
-                writeRecords, ws.tombstones, ws.annotations);
+                writeRecords, ws.tombstones, ws.annotations,
+                ws.stats);
         return ws;
     }
 
@@ -1435,7 +1442,8 @@ public class SyncManager {
 
     private byte[] buildProgressBytes(List<BookStore.Book> books,
             List<SyncCore.Tombstone> tombstones,
-            List<Annotations.Entry> annotations) throws Exception {
+            List<Annotations.Entry> annotations,
+            List<ReadingStats.Entry> stats) throws Exception {
         JSONObject out = new JSONObject();
         out.put("app", "WatermelonReader"); // kept for compatibility
         out.put("version", 2);
@@ -1457,6 +1465,12 @@ public class SyncManager {
         for (Annotations.Entry e : annotations)
             annArr.put(BookStore.annotationToJson(e));
         out.put("annotations", annArr);
+        // Reading stats (older versions ignore this field).
+        JSONArray statArr = new JSONArray();
+        if (stats != null)
+            for (ReadingStats.Entry e : stats)
+                statArr.put(BookStore.statToJson(e));
+        out.put("stats", statArr);
         return out.toString(2).getBytes(StandardCharsets.UTF_8);
     }
 
@@ -1508,7 +1522,8 @@ public class SyncManager {
                 return result;
             }
             byte[] bytes = buildProgressBytes(
-                    ws.books, ws.tombstones, ws.annotations);
+                    ws.books, ws.tombstones, ws.annotations,
+                    ws.stats);
             String ownName = ownProgressFileName();
             Uri writtenUri = null;
             // Fast path: write straight to the remembered own
@@ -1728,6 +1743,7 @@ public class SyncManager {
             List<SyncCore.Record> remoteRecords = new ArrayList<>();
             List<SyncCore.Tombstone> remoteTombstones = new ArrayList<>();
             List<Annotations.Entry> remoteAnnotations = new ArrayList<>();
+            List<ReadingStats.Entry> remoteStats = new ArrayList<>();
             Child progressFile = null;
             String cloudContentFingerprint = "";
             if (!progressFiles.isEmpty()) {
@@ -1772,6 +1788,7 @@ public class SyncManager {
                                         .tombstoneFromJson(
                                                 del.getJSONObject(i)));
                         remoteAnnotations.addAll(annotationsOf(root));
+                        remoteStats.addAll(statsOf(root));
                         JSONArray arr = root.optJSONArray("books");
                         if (arr == null) continue;
                         for (int i = 0; i < arr.length(); i++)
@@ -1887,6 +1904,16 @@ public class SyncManager {
                     allAnnotations.add(e);
             List<Annotations.Entry> mergedAnnotations =
                     Annotations.merge(allAnnotations);
+            // Reading stats: union merge, same device+date+book
+            // keeps max seconds (no double count). Comic stats
+            // are not imported while 漫畫完全不同步 is on.
+            List<ReadingStats.Entry> allStats =
+                    new ArrayList<>(store.loadStats());
+            for (ReadingStats.Entry e : remoteStats)
+                if (!excludeComics || !ReadingStats.isComic(e))
+                    allStats.add(e);
+            List<ReadingStats.Entry> mergedStats =
+                    ReadingStats.merge(allStats);
             SyncCore.Plan plan = SyncCore.plan(
                     localRecords, remoteRecords, cloudNames,
                     mergedTombstones, excludeComics);
@@ -2193,6 +2220,8 @@ public class SyncManager {
                     List<SyncCore.Record> freshRemote = new ArrayList<>();
                     List<Annotations.Entry> freshAnnotations =
                             new ArrayList<>(mergedAnnotations);
+                    List<ReadingStats.Entry> freshStats =
+                            new ArrayList<>(mergedStats);
                     List<SyncCore.Tombstone> freshTombs =
                             new ArrayList<>(mergedTombstones);
                     List<SyncCore.Record> freshKnown =
@@ -2224,11 +2253,17 @@ public class SyncManager {
                                     || !SyncCore.isComicAnnotation(
                                             e, freshKnown))
                                 freshAnnotations.add(e);
+                        for (ReadingStats.Entry e
+                                : statsOf(freshRoot))
+                            if (!excludeComics
+                                    || !ReadingStats.isComic(e))
+                                freshStats.add(e);
                     }
                     mergedTombstones =
                             SyncCore.mergeTombstones(freshTombs);
                     mergedAnnotations =
                             Annotations.merge(freshAnnotations);
+                    mergedStats = ReadingStats.merge(freshStats);
                     List<SyncCore.Record> mine = new ArrayList<>();
                     for (BookStore.Book b : mergedBooks)
                         mine.add(b.toRecord());
@@ -2312,6 +2347,7 @@ public class SyncManager {
             store.save(localLibrary);
             store.saveTombstones(mergedTombstones);
             store.saveAnnotations(mergedAnnotations);
+            store.saveStats(mergedStats);
 
             stage(progress, 94, "寫回雲端…");
             // Write-back set: comic tombstones/annotations never
@@ -2330,11 +2366,16 @@ public class SyncManager {
                 if (!excludeComics || !SyncCore.isComicAnnotation(
                         e, knownForAnnotations))
                     writeAnnotations.add(e);
+            List<ReadingStats.Entry> writeStats = new ArrayList<>();
+            for (ReadingStats.Entry e : mergedStats)
+                if (!excludeComics || !ReadingStats.isComic(e))
+                    writeStats.add(e);
             boolean hasEffectiveTombstone = false;
             for (SyncCore.Tombstone t : writeTombstones)
                 if (t.isDeleted()) hasEffectiveTombstone = true;
             if (mergedBooks.isEmpty() && !hasEffectiveTombstone
-                    && writeAnnotations.isEmpty()) {
+                    && writeAnnotations.isEmpty()
+                    && writeStats.isEmpty()) {
                 // Nothing anywhere: do not create/write a progress
                 // JSON. If the cloud listing was wrong (provider
                 // returned empty), writing an empty JSON here could
@@ -2374,7 +2415,7 @@ public class SyncManager {
                 }
             }
             byte[] bytes = buildProgressBytes(mergedBooks,
-                    writeTombstones, writeAnnotations);
+                    writeTombstones, writeAnnotations, writeStats);
             Uri progressUri;
             if (progressFile != null) {
                 progressUri = progressFile.uri;
@@ -2440,7 +2481,7 @@ public class SyncManager {
                 rememberWrittenState(
                         SyncCore.progressStateFingerprint(
                                 writtenRecords, writeTombstones,
-                                writeAnnotations),
+                                writeAnnotations, writeStats),
                         tree, writtenDocId);
             }
             // v1.12 listing confirmation: reading back through the
@@ -2622,6 +2663,22 @@ public class SyncManager {
                 try {
                     out.add(BookStore.annotationFromJson(
                             ann.getJSONObject(i)));
+                } catch (Exception ignored) {}
+            }
+        return out;
+    }
+
+    /** Reading stats from one progress JSON root; absent in
+     *  files written by older versions. */
+    private static List<ReadingStats.Entry> statsOf(
+            JSONObject root) {
+        List<ReadingStats.Entry> out = new ArrayList<>();
+        JSONArray arr = root.optJSONArray("stats");
+        if (arr != null)
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    out.add(BookStore.statFromJson(
+                            arr.getJSONObject(i)));
                 } catch (Exception ignored) {}
             }
         return out;

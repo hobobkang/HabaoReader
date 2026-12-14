@@ -482,6 +482,59 @@ public class BookStore {
         } catch (Exception ignored) {}
     }
 
+    // ---------- reading statistics ----------
+    // Daily per-device aggregates (ReadingStats), stored
+    // separately and synced inside each device's progress
+    // JSON ("stats" array); older versions ignore the field.
+
+    public static JSONObject statToJson(ReadingStats.Entry e)
+            throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("device", e.device); o.put("date", e.date);
+        o.put("hash", e.hash); o.put("legacyId", e.legacyId);
+        o.put("title", e.title); o.put("format", e.format);
+        o.put("shelf", e.shelf); o.put("size", e.size);
+        o.put("seconds", e.seconds);
+        return o;
+    }
+
+    public static ReadingStats.Entry statFromJson(JSONObject o) {
+        ReadingStats.Entry e = new ReadingStats.Entry();
+        e.device = o.optString("device");
+        e.date = o.optString("date");
+        e.hash = o.optString("hash");
+        e.legacyId = o.optString("legacyId");
+        e.title = o.optString("title");
+        e.format = o.optString("format");
+        e.shelf = o.optString("shelf");
+        e.size = o.optLong("size");
+        e.seconds = o.optLong("seconds");
+        return e;
+    }
+
+    public synchronized List<ReadingStats.Entry> loadStats() {
+        List<ReadingStats.Entry> list = new ArrayList<>();
+        JSONArray arr = loadArray("stats", "閱讀統計");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    list.add(statFromJson(arr.getJSONObject(i)));
+                } catch (Exception ignored) {}
+            }
+        }
+        return ReadingStats.merge(list);
+    }
+
+    public synchronized void saveStats(
+            List<ReadingStats.Entry> list) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (ReadingStats.Entry e : ReadingStats.merge(list))
+                arr.put(statToJson(e));
+            prefs.edit().putString("stats", arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
     /** Add or update one annotation (merge keeps tombstones). */
     public synchronized void upsertAnnotation(Annotations.Entry e) {
         List<Annotations.Entry> list = loadAnnotations();

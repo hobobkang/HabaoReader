@@ -19,6 +19,8 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.provider.DocumentsContract;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -41,6 +43,7 @@ public class MainActivity extends Activity {
     private static final int REQ_LOCAL_SYNC_DIR = 1004;
     private static final int REQ_IMPORT_FONT = 1005;
     private static final int REQ_ADD_ORIGINAL_FILES = 1006;
+    private static final int REQ_EXPORT_NOTES = 1007;
 
     private SharedPreferences settings;
     private BookStore store;
@@ -103,6 +106,27 @@ public class MainActivity extends Activity {
     // Comic shelf second level: series key being browsed,
     // null = series list (first level).
     private String comicSeriesKey;
+    // Library search query (session only; empty = show all).
+    private String libraryQuery = "";
+    // Update check (GitHub latest release, at most once a
+    // day on open; cached result drives the home banner).
+    // Never forced: banner only, tap opens the download.
+    private String latestKnownVersion = "";
+    private String latestKnownUrl = "";
+    private String latestKnownNotes = "";
+    private boolean updateCheckRunning = false;
+    private String lastBookSearchQuery = "";
+    // TTS (system voice): lazy engine, one chunk at a time so
+    // the page can follow and progress can be saved.
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
+    private boolean ttsSpeaking = false;
+    private List<ReaderExtras.Chunk> ttsChunks;
+    private int ttsChunkIndex = 0;
+    private BookStore.Book ttsBook;
+    private Button quickTtsBtn;
+    private String pendingNotesText;
+    private String pendingNotesName;
     // Library multi-select (Kang): long-press a book/series to
     // enter, tap to toggle (a series toggles as a whole), then
     // batch-delete (tombstones) or batch-move shelf from the
@@ -169,6 +193,21 @@ public class MainActivity extends Activity {
 
     // Reader state
     private BookStore.Book currentBook;
+    // Reading-stats timing: tick every 30s while reading;
+    // credit stops IDLE_CAP after the last page turn/tap so a
+    // book left open does not inflate the totals.
+    private long statsLastTickAt = 0;
+    private long statsLastActivityAt = 0;
+    private double statsPendingSeconds = 0;
+    private final android.os.Handler statsHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable statsTick = new Runnable() {
+        @Override public void run() {
+            flushStats();
+            if (inReader)
+                statsHandler.postDelayed(this, 30 * 1000L);
+        }
+    };
     /** Pre-open document check / stale-record relocation in
      *  flight; extra taps are ignored until it resolves. */
     private boolean openCheckRunning = false;
@@ -414,6 +453,9 @@ public class MainActivity extends Activity {
         floatBtnXFrac = safeFloat("floatBtnXFrac", -1f);
         floatBtnYFrac = safeFloat("floatBtnYFrac", -1f);
         autoSync = safeBool("autoSync", false);
+        latestKnownVersion = safeString("latestKnownVersion", "");
+        latestKnownUrl = safeString("latestKnownUrl", "");
+        latestKnownNotes = safeString("latestKnownNotes", "");
         applyOrientation();
         showLibrary();
         if (!store.quarantineNote.isEmpty())
@@ -444,6 +486,7 @@ public class MainActivity extends Activity {
                         .postDelayed(this::markStartupStable, 120000L);
             }
             scheduleAutoSync();
+            maybeCheckForUpdate();
             if (CrashLog.hasUnacknowledgedCrash(this))
                 showCrashNoticeDialog();
         }
@@ -556,11 +599,25 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        flushStats();
         saveProgress();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        // Background time never counts: restart the clock.
+        statsLastTickAt = System.currentTimeMillis();
+        statsLastActivityAt = statsLastTickAt;
+        if (inReader) {
+            statsHandler.removeCallbacks(statsTick);
+            statsHandler.postDelayed(statsTick, 30 * 1000L);
+        }
+    }
+
     @Override protected void onDestroy() {
+        stopTts(true);
         autoSyncHandler.removeCallbacks(autoSyncTask);
+        statsHandler.removeCallbacks(statsTick);
         super.onDestroy();
     }
 
@@ -687,6 +744,22 @@ public class MainActivity extends Activity {
      *   the label text at the same x regardless of symbol width
      *   or selected bold.
      */
+    /** One line, never wrapped or clipped: clears the default
+     *  button minimum width (which forced 書籤清單/書內搜尋/
+     *  匯出筆記 to wrap in the quick panel on phone widths) and
+     *  auto-shrinks the text to fit its cell instead. */
+    private void fitSingleLine(Button b, float maxSp) {
+        b.setSingleLine(true);
+        b.setEllipsize(null);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setTextSize(maxSp);
+        if (android.os.Build.VERSION.SDK_INT >= 26)
+            b.setAutoSizeTextTypeUniformWithConfiguration(
+                    10, Math.round(maxSp), 1,
+                    TypedValue.COMPLEX_UNIT_SP);
+    }
+
     private void styleQuickOptionButton(Button b, boolean selected,
             String text) {
         styleOptionButton(b, selected, text);
@@ -694,7 +767,7 @@ public class MainActivity extends Activity {
                 b.getBackground(), dp(4), dp(6), dp(4), dp(6)));
         b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
         b.setPadding(dp(10), dp(6), dp(6), dp(6));
-        b.setTextSize(15);
+        fitSingleLine(b, 15);
         android.text.SpannableString span =
                 new android.text.SpannableString(
                         (selected ? "●" : "○") + "\t" + text);
@@ -844,6 +917,305 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Daily update check: background GET of GitHub's latest
+     *  release for hobobkang/HabaoReader. Attempt time is
+     *  recorded up front so even offline opens check at most
+     *  once a day. Failure is silent (no prompt, no retry
+     *  until tomorrow); a newer release only adds the home
+     *  banner — never a forced dialog. */
+    private void maybeCheckForUpdate() {
+        if (safeMode || updateCheckRunning) return;
+        long now = System.currentTimeMillis();
+        long last = 0;
+        try {
+            last = settings.getLong("lastUpdateCheckAt", 0);
+        } catch (ClassCastException ignored) { }
+        if (!UpdateCheck.shouldCheck(last, now)) return;
+        updateCheckRunning = true;
+        settings.edit().putLong("lastUpdateCheckAt", now).apply();
+        new Thread(() -> {
+            java.net.HttpURLConnection conn = null;
+            try {
+                conn = (java.net.HttpURLConnection) new java.net.URL(
+                        UpdateCheck.LATEST_RELEASE_API)
+                        .openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                conn.setRequestProperty("Accept",
+                        "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent",
+                        "HabaoReader/" + appVersionName());
+                if (conn.getResponseCode() != 200) return;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(
+                                conn.getInputStream(),
+                                StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    int n;
+                    while ((n = br.read(buf)) > 0)
+                        sb.append(buf, 0, n);
+                }
+                UpdateCheck.Release rel =
+                        UpdateCheck.parseLatest(sb.toString());
+                if (rel == null) return;
+                boolean changed = !rel.version.equals(
+                        latestKnownVersion)
+                        || !rel.downloadUrl.equals(latestKnownUrl)
+                        || !rel.notes.equals(latestKnownNotes);
+                latestKnownVersion = rel.version;
+                latestKnownUrl = rel.downloadUrl;
+                latestKnownNotes = rel.notes;
+                settings.edit()
+                        .putString("latestKnownVersion", rel.version)
+                        .putString("latestKnownUrl", rel.downloadUrl)
+                        .putString("latestKnownNotes", rel.notes)
+                        .apply();
+                if (changed && !inReader && !inSettingsPage)
+                    runOnUiThread(this::showLibrary);
+            } catch (Exception ignored) {
+                // Offline / GitHub unreachable: stay silent.
+            } finally {
+                if (conn != null) conn.disconnect();
+                updateCheckRunning = false;
+            }
+        }).start();
+    }
+
+    /** Tapping 「有新版 X，查看更新」 first shows that
+     *  version's changelog (the GitHub Release body, which
+     *  publishing must fill with the version changelog),
+     *  then lets the user choose 下載更新 or 稍後. */
+    private void showUpdateDialog() {
+        final String url = latestKnownUrl.isEmpty()
+                ? UpdateCheck.RELEASES_PAGE : latestKnownUrl;
+        String notes = latestKnownNotes.trim();
+        if (notes.isEmpty())
+            notes = "此版更新內容請見下載頁。";
+        TextView body = label(notes, 15);
+        body.setPadding(dp(20), dp(8), dp(20), dp(8));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        new AlertDialog.Builder(this)
+                .setTitle("有新版 " + latestKnownVersion)
+                .setView(scroll)
+                .setPositiveButton("下載更新", (d, w) -> {
+                    try {
+                        startActivity(new Intent(
+                                Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception e) {
+                        toast("無法開啟下載頁：" + url);
+                    }
+                })
+                .setNegativeButton("稍後", null)
+                .show();
+    }
+
+    /** Credit elapsed reading time since the last tick, capped
+     *  at IDLE_CAP after the last page turn/tap. Settings panel
+     *  open = not reading. Whole seconds are stored; the
+     *  sub-second remainder carries over. */
+    private void flushStats() {
+        long now = System.currentTimeMillis();
+        if (!inReader || currentBook == null || loading
+                || statsLastTickAt == 0
+                || (settingsPanel != null
+                        && settingsPanel.getVisibility()
+                                == View.VISIBLE)) {
+            statsLastTickAt = now;
+            return;
+        }
+        long creditUntil = Math.min(now,
+                statsLastActivityAt + ReadingStats.IDLE_CAP_MS);
+        long creditMs = Math.max(0, creditUntil - statsLastTickAt);
+        String date = ReadingStats.dateOf(statsLastTickAt);
+        statsLastTickAt = now;
+        if (creditMs <= 0) return;
+        statsPendingSeconds += creditMs / 1000.0;
+        long whole = (long) statsPendingSeconds;
+        if (whole <= 0) return;
+        statsPendingSeconds -= whole;
+        store.saveStats(ReadingStats.addSeconds(
+                store.loadStats(), sync.getDeviceId(), date,
+                currentBook.hash, currentBook.legacyId,
+                currentBook.title, currentBook.format,
+                currentBook.shelf, currentBook.size, whole));
+    }
+
+    private int statsShelfTab = 0;   // 0 all 1 book 2 comic
+    private int statsPeriodTab = 0;  // month/quarter/year
+
+    /** Reading statistics page: today/week/total/streak/
+     *  finished, last-7-days bars, month/quarter/year periods
+     *  and per-book totals; 全部/書籍/漫畫 switch filters by
+     *  effective shelf. Compact black-and-white. */
+    private void showStats() {
+        flushStats();
+        final LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.WHITE);
+        root.setPadding(dp(16), dp(16), dp(16), dp(12));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.WHITE);
+        scroll.addView(root);
+        final Runnable[] rebuild = new Runnable[1];
+        rebuild[0] = () -> {
+            root.removeAllViews();
+            String shelf = statsShelfTab == 1
+                    ? BookFormats.SHELF_BOOK
+                    : statsShelfTab == 2
+                            ? BookFormats.SHELF_COMIC : "";
+            List<ReadingStats.Entry> list = ReadingStats
+                    .filterShelf(store.loadStats(), shelf);
+            String today = ReadingStats.dateOf(
+                    System.currentTimeMillis());
+            // Shelf switch. Fixed 48dp height + single-line
+            // auto-shrink + top spacing: the tabs used to sit
+            // pressed against the dialog title and clip their
+            // text on phone screens (Kang screenshot).
+            LinearLayout shelfRow = new LinearLayout(this);
+            shelfRow.setPadding(0, dp(6), 0, dp(4));
+            String[] shelfNames = {"全部", "書籍", "漫畫"};
+            for (int i = 0; i < 3; i++) {
+                final int idx = i;
+                Button b = bigButton(shelfNames[i]);
+                b.setMinHeight(dp(48));
+                b.setGravity(Gravity.CENTER);
+                b.setPadding(dp(6), dp(10), dp(6), dp(10));
+                fitSingleLine(b, 16);
+                if (statsShelfTab == i) {
+                    b.setBackgroundColor(Color.BLACK);
+                    b.setTextColor(Color.WHITE);
+                }
+                b.setOnClickListener(v -> {
+                    statsShelfTab = idx;
+                    rebuild[0].run();
+                });
+                shelfRow.addView(b, new LinearLayout.LayoutParams(
+                        0, dp(48), 1f));
+            }
+            root.addView(shelfRow);
+            int finished = 0;
+            for (BookStore.Book b : store.load()) {
+                if (!shelf.isEmpty() && !shelf.equals(
+                        BookFormats.shelfOf(b.format, b.shelf)))
+                    continue;
+                if (b.percent() >= 0.995) finished++;
+            }
+            TextView summary = label(
+                    "今日 " + ReadingStats.formatDuration(
+                            ReadingStats.secondsOn(list, today))
+                    + "　本週 " + ReadingStats.formatDuration(
+                            ReadingStats.weekSeconds(list, today))
+                    + "\n累計 " + ReadingStats.formatDuration(
+                            ReadingStats.totalSeconds(list))
+                    + "　連續 " + ReadingStats.streakDays(list, today)
+                    + " 天　讀完 " + finished + " 本", 16);
+            summary.setPadding(0, dp(10), 0, dp(6));
+            root.addView(summary);
+            // Last 7 days bars
+            root.addView(label("近 7 天", 15));
+            long[] last7 = ReadingStats.last7Days(list, today);
+            long max = 1;
+            for (long v : last7) max = Math.max(max, v);
+            String[] dow = {"一", "二", "三", "四", "五", "六", "日"};
+            for (int i = 0; i < 7; i++) {
+                String date = ReadingStats.shiftDays(today, i - 6);
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, dp(2), 0, dp(2));
+                // Weekday from the date itself (Mon-first index).
+                java.util.Calendar cal = java.util.Calendar
+                        .getInstance();
+                cal.clear();
+                String[] pp = date.split("-");
+                cal.set(Integer.parseInt(pp[0]),
+                        Integer.parseInt(pp[1]) - 1,
+                        Integer.parseInt(pp[2]));
+                int wd = (cal.get(java.util.Calendar.DAY_OF_WEEK)
+                        + 5) % 7;
+                TextView dayLabel = label(
+                        date.substring(5).replace("-", "/")
+                                + "（" + dow[wd] + "）", 13);
+                row.addView(dayLabel,
+                        new LinearLayout.LayoutParams(dp(92),
+                                LinearLayout.LayoutParams
+                                        .WRAP_CONTENT));
+                View bar = new View(this);
+                bar.setBackgroundColor(Color.BLACK);
+                row.addView(bar, new LinearLayout.LayoutParams(
+                        0, dp(14), Math.max(0.01f, last7[i])));
+                View spacer = new View(this);
+                row.addView(spacer, new LinearLayout.LayoutParams(
+                        0, dp(14),
+                        Math.max(0.01f, max - last7[i])));
+                TextView val = label(" "
+                        + ReadingStats.formatDuration(last7[i]), 13);
+                row.addView(val, new LinearLayout.LayoutParams(
+                        dp(86), LinearLayout.LayoutParams
+                                .WRAP_CONTENT));
+                root.addView(row);
+            }
+            // Period switch: month / quarter / year
+            LinearLayout periodRow = new LinearLayout(this);
+            periodRow.setPadding(0, dp(10), 0, dp(4));
+            String[] periodNames = {"每月", "每季", "每年"};
+            for (int i = 0; i < 3; i++) {
+                final int idx = i;
+                Button b = bigButton(periodNames[i]);
+                b.setMinHeight(dp(48));
+                b.setGravity(Gravity.CENTER);
+                b.setPadding(dp(6), dp(10), dp(6), dp(10));
+                fitSingleLine(b, 16);
+                if (statsPeriodTab == i) {
+                    b.setBackgroundColor(Color.BLACK);
+                    b.setTextColor(Color.WHITE);
+                }
+                b.setOnClickListener(v -> {
+                    statsPeriodTab = idx;
+                    rebuild[0].run();
+                });
+                periodRow.addView(b, new LinearLayout.LayoutParams(
+                        0, dp(48), 1f));
+            }
+            root.addView(periodRow);
+            for (ReadingStats.Period p : ReadingStats.periods(
+                    list, statsPeriodTab, today)) {
+                root.addView(label(p.label + "　"
+                        + ReadingStats.formatDuration(p.seconds)
+                        + "　" + p.books + " 本　" + p.days + " 天",
+                        15));
+            }
+            // Per-book totals (top 15)
+            TextView perBookTitle = label("每本閱讀時間", 15);
+            perBookTitle.setPadding(0, dp(12), 0, dp(4));
+            root.addView(perBookTitle);
+            List<ReadingStats.Entry> perBook =
+                    ReadingStats.perBook(list);
+            if (perBook.isEmpty())
+                root.addView(label("尚無紀錄，開始閱讀後自動計時"
+                        + "（5 分鐘沒翻頁自動暫停）", 14));
+            for (int i = 0; i < Math.min(15, perBook.size()); i++) {
+                ReadingStats.Entry e = perBook.get(i);
+                root.addView(label(e.title + "　"
+                        + ReadingStats.formatDuration(e.seconds),
+                        14));
+            }
+            TextView note = label(
+                    "5 分鐘沒翻頁自動暫停計時；統計會隨進度同步"
+                    + "到其他裝置（漫畫完全不同步開啟時漫畫不傳）",
+                    12);
+            note.setPadding(0, dp(12), 0, 0);
+            root.addView(note);
+        };
+        rebuild[0].run();
+        new AlertDialog.Builder(this)
+                .setTitle("閱讀統計")
+                .setView(scroll)
+                .setPositiveButton("關閉", null)
+                .show();
+    }
+
     /**
      * Concise changelog page (Kang): newest first, 2-4 short
      * lines per version. Content lives in assets/changelog.txt
@@ -890,6 +1262,39 @@ public class MainActivity extends Activity {
         scroll.addView(body);
         new AlertDialog.Builder(this)
                 .setTitle("Changelog")
+                .setView(scroll)
+                .setPositiveButton("關閉", null)
+                .show();
+    }
+
+    /**
+     * License page (Kang): full text identical to the repo
+     * LICENSE (non-commercial, attribution required), kept in
+     * assets/license.txt so the app and GitHub stay in sync.
+     * Scrollable, close button, same style as Changelog.
+     */
+    private void showLicense() {
+        String text;
+        try (InputStream in = getAssets().open("license.txt")) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            text = "授權宣告讀取失敗。";
+        }
+        TextView body = new TextView(this);
+        body.setText(text.trim());
+        body.setTextSize(15);
+        body.setTextColor(Color.BLACK);
+        body.setLineSpacing(0, 1.35f);
+        body.setPadding(dp(18), dp(12), dp(18), dp(16));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.WHITE);
+        scroll.addView(body);
+        new AlertDialog.Builder(this)
+                .setTitle("授權宣告")
                 .setView(scroll)
                 .setPositiveButton("關閉", null)
                 .show();
@@ -949,23 +1354,47 @@ public class MainActivity extends Activity {
         subtitleRow.setOrientation(LinearLayout.HORIZONTAL);
         subtitleRow.setGravity(Gravity.CENTER_VERTICAL);
         // Subtitle single line (Kang): "HabaoReader vX
-        // (Changelog)"; (Changelog) is plain clickable text —
-        // no underline, no button frame/background. Touch area
-        // padded vertically only so the line never wraps.
-        // 12.5sp: at 320dp wide the text column is
-        // 320 - 28 (root padding) - 60 (icon) - 12 (gap) = 220dp,
-        // and the full subtitle measures ~204dp at 12.5sp (DejaVu,
-        // wider than Roboto) plus 2dp link padding, so it fits on
-        // one line with ~14dp clearance from the icon.
-        TextView subtitle = label(
+        // (Changelog) (授權)"; both links are plain clickable
+        // text — no underline, no button frame/background.
+        // Touch area padded vertically only so the line never
+        // wraps. At 320dp wide the text column is
+        // 320 - 28 (root padding) - 60 (icon) - 12 (gap) = 220dp;
+        // after layout the three pieces shrink together just
+        // enough to fit the column (floor 10sp) instead of
+        // running under the icon; wider screens keep 12.5sp.
+        // Reading stats is NOT here (Kang): it lives in the
+        // bottom function row as a full button.
+        final TextView subtitle = label(
                 "HabaoReader v" + appVersionName() + " ", 12.5f);
         subtitle.setSingleLine(true);
         subtitleRow.addView(subtitle);
-        TextView changelogLink = label("(Changelog)", 12.5f);
+        final TextView changelogLink = label("(Changelog)", 12.5f);
         changelogLink.setSingleLine(true);
         changelogLink.setPadding(dp(1), dp(10), dp(1), dp(10));
         changelogLink.setOnClickListener(v -> showChangelog());
         subtitleRow.addView(changelogLink);
+        final TextView licenseLink = label(" (授權)", 12.5f);
+        licenseLink.setSingleLine(true);
+        licenseLink.setPadding(dp(1), dp(10), dp(1), dp(10));
+        licenseLink.setOnClickListener(v -> showLicense());
+        subtitleRow.addView(licenseLink);
+        subtitleRow.post(() -> {
+            int avail = subtitleRow.getWidth();
+            if (avail <= 0) return;
+            float total = subtitle.getPaint().measureText(
+                    subtitle.getText().toString())
+                    + changelogLink.getPaint().measureText(
+                            changelogLink.getText().toString())
+                    + licenseLink.getPaint().measureText(
+                            licenseLink.getText().toString())
+                    + dp(4);
+            if (total > avail) {
+                float size = Math.max(9.5f, 12.5f * avail / total);
+                subtitle.setTextSize(size);
+                changelogLink.setTextSize(size);
+                licenseLink.setTextSize(size);
+            }
+        });
         headerText.addView(subtitleRow);
         header.addView(headerText, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -988,6 +1417,20 @@ public class MainActivity extends Activity {
         TextView syncLine = label(compactSyncStatus(), 14);
         syncLine.setOnClickListener(v -> showSettingsPage());
         root.addView(syncLine);
+        // New-version banner (only when GitHub's latest
+        // release is actually newer than this install;
+        // e.g. local 1.28 vs remote 1.27 shows nothing).
+        if (UpdateCheck.isNewer(latestKnownVersion,
+                appVersionName())) {
+            TextView updateLine = label("有新版 "
+                    + latestKnownVersion + "，查看更新", 15);
+            updateLine.setTypeface(
+                    android.graphics.Typeface.DEFAULT_BOLD);
+            updateLine.setPadding(0, dp(10), 0, dp(10));
+            updateLine.setOnClickListener(
+                    v -> showUpdateDialog());
+            root.addView(updateLine);
+        }
 
         // Bookshelf tabs (Kang): 全部/書籍/漫畫, selected inverted
         // (black bg, white text), counts shown, choice persisted.
@@ -1023,6 +1466,46 @@ public class MainActivity extends Activity {
             shelfBtns[i] = sb;
         }
         root.addView(row(shelfBtns[0], shelfBtns[1], shelfBtns[2]));
+        // Library search (600+ books): type a title / series
+        // name, tap 搜尋; 清除 restores the full shelf. Applies
+        // inside the current shelf tab.
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText searchInput = new EditText(this);
+        searchInput.setHint("搜尋書名／系列名…");
+        searchInput.setText(libraryQuery);
+        searchInput.setSingleLine(true);
+        searchInput.setTextSize(16);
+        searchInput.setMinHeight(dp(48));
+        searchInput.setImeOptions(
+                android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        Runnable doLibrarySearch = () -> {
+            libraryQuery = searchInput.getText().toString().trim();
+            comicSeriesKey = null;
+            showLibrary();
+        };
+        searchInput.setOnEditorActionListener((v, actionId, ev) -> {
+            doLibrarySearch.run();
+            return true;
+        });
+        Button searchBtn = bigButton("搜尋");
+        searchBtn.setOnClickListener(v -> doLibrarySearch.run());
+        Button clearSearchBtn = bigButton("清除");
+        clearSearchBtn.setOnClickListener(v -> {
+            libraryQuery = "";
+            showLibrary();
+        });
+        searchRow.addView(searchInput, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        searchRow.addView(searchBtn, new LinearLayout.LayoutParams(
+                dp(84), LinearLayout.LayoutParams.WRAP_CONTENT));
+        searchRow.addView(clearSearchBtn, new LinearLayout.LayoutParams(
+                dp(84), LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(searchRow);
+        if (!libraryQuery.isEmpty())
+            root.addView(label("搜尋「" + libraryQuery
+                    + "」的結果（點清除看全部）", 14));
 
         root.addView(label(libraryShelf == 2
                 && comicSeriesKey != null
@@ -1044,53 +1527,54 @@ public class MainActivity extends Activity {
             saveSettings();
             showLibrary();
         });
+        fitSingleLine(textModeBtn, 16);
+        fitSingleLine(coverModeBtn, 16);
         root.addView(row(textModeBtn, coverModeBtn));
-        // Sort row (Kang): 「排序方式」 label + four options on
-        // one row, ○/● convention, choice persisted and shared
-        // by all shelves. Hidden in the comic episode level,
-        // which always stays in episode order.
+        // Sort dropdown (Kang): label + current choice on one
+        // roomy button; tapping opens the four choices. The old
+        // label + four option buttons on one row clipped text
+        // (最近閱讀/加入時間) on phone-width screens. Choice is
+        // persisted and shared by all shelves. Hidden in the
+        // comic episode level, which stays in episode order.
         if (!(libraryShelf == 2 && comicSeriesKey != null)) {
-            LinearLayout sortRow = new LinearLayout(this);
-            sortRow.setOrientation(LinearLayout.HORIZONTAL);
-            sortRow.setGravity(Gravity.CENTER_VERTICAL);
-            TextView sortLabel = label("排序方式", 14);
-            sortLabel.setSingleLine(true);
-            sortLabel.setPadding(dp(2), 0, 0, 0);
-            sortRow.addView(sortLabel, new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f));
-            float[] sortWeights = {1.2f, 0.8f, 1.2f, 0.8f};
-            for (int i = 0; i < LibrarySort.NAMES.length; i++) {
-                final int sortIdx = i;
-                Button sortBtn = bigButton("");
-                sortBtn.setTextSize(14);
-                sortBtn.setSingleLine(true);
-                sortBtn.setMinHeight(dp(44));
-                sortBtn.setPadding(dp(2), dp(4), dp(2), dp(4));
-                styleOptionButton(sortBtn, librarySort == i,
-                        LibrarySort.NAMES[i]);
-                sortBtn.setOnClickListener(v -> {
-                    if (librarySort == sortIdx) return;
-                    librarySort = sortIdx;
-                    saveSettings();
-                    showLibrary();
-                });
-                LinearLayout.LayoutParams lp =
-                        new LinearLayout.LayoutParams(0,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        sortWeights[i]);
-                lp.setMargins(dp(2), dp(2), dp(2), dp(2));
-                sortRow.addView(sortBtn, lp);
-            }
-            root.addView(sortRow);
+            Button sortBtn = bigButton("排序方式："
+                    + LibrarySort.NAMES[librarySort] + "  ▾");
+            sortBtn.setGravity(Gravity.LEFT
+                    | Gravity.CENTER_VERTICAL);
+            sortBtn.setPadding(dp(12), dp(4), dp(12), dp(4));
+            sortBtn.setMinHeight(dp(44));
+            fitSingleLine(sortBtn, 15);
+            sortBtn.setOnClickListener(v ->
+                    new AlertDialog.Builder(this)
+                            .setTitle("排序方式")
+                            .setSingleChoiceItems(LibrarySort.NAMES,
+                                    librarySort, (d, which) -> {
+                                        d.dismiss();
+                                        if (librarySort == which)
+                                            return;
+                                        librarySort = which;
+                                        saveSettings();
+                                        showLibrary();
+                                    })
+                            .setNegativeButton("取消", null)
+                            .show());
+            LinearLayout.LayoutParams sortLp =
+                    new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT);
+            sortLp.setMargins(dp(2), dp(2), dp(2), dp(2));
+            root.addView(sortBtn, sortLp);
         }
         List<BookStore.Book> books = new ArrayList<>();
         for (BookStore.Book b : allBooks) {
             String shelf = BookFormats.shelfOf(b.format, b.shelf);
-            if (libraryShelf == 0
+            if ((libraryShelf == 0
                     || (libraryShelf == 1
                     && BookFormats.SHELF_BOOK.equals(shelf))
                     || (libraryShelf == 2
                     && BookFormats.SHELF_COMIC.equals(shelf)))
+                    && ReaderExtras.libraryMatches(b.title,
+                            b.sourceFolder, libraryQuery))
                 books.add(b);
         }
         LibrarySort.sortBooks(books, librarySort);
@@ -1101,7 +1585,10 @@ public class MainActivity extends Activity {
         if (books.isEmpty()) {
             root.addView(label(allBooks.isEmpty()
                     ? "尚無書籍。點下方「開啟書籍」選一本書（EPUB/PDF/TXT/MOBI/FB2/DOCX/漫畫壓縮檔等）。"
-                    : "這個書櫃目前沒有書。", 16));
+                    : !libraryQuery.isEmpty()
+                            ? "找不到符合「" + libraryQuery
+                                    + "」的書，點上方「清除」看全部。"
+                            : "這個書櫃目前沒有書。", 16));
         } else if (libraryShelf == 2) {
             buildComicShelf(root, books);
         } else {
@@ -1110,10 +1597,12 @@ public class MainActivity extends Activity {
         root.addView(label(librarySelectMode
                 ? "多選模式：點按勾選／取消，系列整組勾選；下方可全選、移櫃或刪除所選。"
                 : "小提示：閱讀時點按翻頁（區域可在設定調整）、點中央開設定，音量鍵也可翻頁。長按書籍或系列進入多選，可批次刪除或移到書籍櫃／漫畫櫃（同步後其他裝置一併更新）。", 14));
-        // Fixed bottom bar (v1.11): four actions in two rows of two
-        // — 開啟書籍/設定 above, 立即同步/關閉軟體 below — always
-        // reachable however long the book list is, and two-per-row
-        // keeps button text untruncated on narrow e-ink screens.
+        // Fixed bottom bar (v1.11, stats added Kang): five
+        // actions in two rows — 開啟書籍/閱讀統計/設定 above,
+        // 立即同步/關閉軟體 below — always reachable however
+        // long the book list is. Buttons are single-line
+        // auto-shrink so three-across never clips on narrow
+        // phone/e-ink screens.
         // The library scroll area above simply shrinks by one row.
         bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.VERTICAL);
@@ -1139,6 +1628,8 @@ public class MainActivity extends Activity {
         }
         Button openBtn = headerButton("開啟書籍");
         openBtn.setOnClickListener(v -> pickBook());
+        Button statsBtn = headerButton("閱讀統計");
+        statsBtn.setOnClickListener(v -> showStats());
         Button settingsBtn = headerButton("設定");
         settingsBtn.setOnClickListener(v -> showSettingsPage());
         Button syncBtn = headerButton("立即同步");
@@ -1146,10 +1637,19 @@ public class MainActivity extends Activity {
         registerManualSyncButton(syncBtn);
         Button exitBtn = headerButton("關閉軟體");
         exitBtn.setOnClickListener(v -> confirmExit());
+        fitSingleLine(openBtn, 15);
+        fitSingleLine(statsBtn, 15);
+        fitSingleLine(settingsBtn, 15);
+        fitSingleLine(syncBtn, 15);
+        fitSingleLine(exitBtn, 15);
         LinearLayout bottomRow1 = new LinearLayout(this);
         bottomRow1.setOrientation(LinearLayout.HORIZONTAL);
         bottomRow1.addView(openBtn, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams statsLp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        statsLp.leftMargin = dp(8);
+        bottomRow1.addView(statsBtn, statsLp);
         LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         settingsLp.leftMargin = dp(8);
@@ -2992,6 +3492,27 @@ public class MainActivity extends Activity {
         }
         if (data.getData() == null) return;
         Uri uri = data.getData();
+        if (req == REQ_EXPORT_NOTES) {
+            final String text = pendingNotesText;
+            pendingNotesText = null;
+            if (text == null) return;
+            new Thread(() -> {
+                boolean ok = false;
+                try (OutputStream os = getContentResolver()
+                        .openOutputStream(uri, "wt")) {
+                    if (os != null) {
+                        os.write(text.getBytes(
+                                StandardCharsets.UTF_8));
+                        ok = true;
+                    }
+                } catch (Exception ignored) {}
+                final boolean done = ok;
+                runOnUiThread(() -> toast(done
+                        ? "筆記已匯出成文字檔"
+                        : "匯出失敗，請換個位置再試"));
+            }).start();
+            return;
+        }
         if (req == REQ_OPEN_BOOK) {
             try {
                 getContentResolver().takePersistableUriPermission(uri,
@@ -3299,7 +3820,13 @@ public class MainActivity extends Activity {
                 break;
             }
         }
+        stopTts(false);
+        flushStats();
         currentBook = book;
+        statsLastTickAt = System.currentTimeMillis();
+        statsLastActivityAt = statsLastTickAt;
+        statsHandler.removeCallbacks(statsTick);
+        statsHandler.postDelayed(statsTick, 30 * 1000L);
         currentToc = new ArrayList<>();
         tocSourceNote = "";
         progressUserMoved = false;
@@ -3355,6 +3882,9 @@ public class MainActivity extends Activity {
                 // page start; saving that with a fresh timestamp made
                 // a just-opened book outrank the other device's real
                 // progress. Keep the stored anchor offset untouched.
+                if (userInitiated)
+                    statsLastActivityAt =
+                            System.currentTimeMillis();
                 if (currentBook != null && !loading && userInitiated
                         && currentBook.offset != offset) {
                     currentBook.offset = offset;
@@ -3931,11 +4461,18 @@ public class MainActivity extends Activity {
         cardBg.setCornerRadius(dp(8));
         card.setBackground(cardBg);
         card.setPadding(dp(14), dp(10), dp(14), dp(12));
-        card.setOnTouchListener((v, ev) -> true); // consume: stay open
         TextView cardTitle = label("快速調整", 17);
         cardTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         card.addView(cardTitle);
 
+        // Action grid adapts to screen width (Kang): phone
+        // widths get two roomy columns, larger readers three.
+        // Buttons are single-line with auto-shrinking text, so
+        // 書籤清單/書內搜尋/匯出筆記 never wrap or clip.
+        float screenWidthDp = getResources().getDisplayMetrics()
+                .widthPixels
+                / getResources().getDisplayMetrics().density;
+        boolean narrowPanel = screenWidthDp < 380;
         card.addView(label("目錄／書籤／畫線", 15));
         Button tocBtn = bigButton("目錄");
         Button bookmarkBtn = bigButton("書籤清單");
@@ -3952,7 +4489,37 @@ public class MainActivity extends Activity {
             quickOverlay.setVisibility(View.GONE);
             showHighlightsDialog();
         });
-        card.addView(row(tocBtn, bookmarkBtn, highlightBtn));
+        Button quickSearchBtn = bigButton("書內搜尋");
+        quickTtsBtn = bigButton("朗讀");
+        Button quickExportBtn = bigButton("匯出筆記");
+        quickSearchBtn.setOnClickListener(v -> {
+            quickOverlay.setVisibility(View.GONE);
+            showBookSearchDialog();
+        });
+        quickTtsBtn.setOnClickListener(v -> {
+            quickOverlay.setVisibility(View.GONE);
+            toggleTts();
+        });
+        quickExportBtn.setOnClickListener(v -> {
+            quickOverlay.setVisibility(View.GONE);
+            showExportNotesDialog();
+        });
+        for (Button b : new Button[]{tocBtn, bookmarkBtn,
+                highlightBtn, quickSearchBtn, quickTtsBtn,
+                quickExportBtn}) {
+            b.setPadding(dp(2), dp(4), dp(2), dp(4));
+            b.setMinHeight(dp(44));
+            fitSingleLine(b, 15);
+        }
+        if (narrowPanel) {
+            card.addView(row(tocBtn, bookmarkBtn));
+            card.addView(row(highlightBtn, quickSearchBtn));
+            card.addView(row(quickTtsBtn, quickExportBtn));
+        } else {
+            card.addView(row(tocBtn, bookmarkBtn, highlightBtn));
+            card.addView(row(quickSearchBtn, quickTtsBtn,
+                    quickExportBtn));
+        }
 
         // Quick bookmark toggle for the current page (Kang):
         // ○ 加入本頁書籤 / ● 本頁已加入書籤（點按移除）.
@@ -3966,10 +4533,8 @@ public class MainActivity extends Activity {
         card.addView(quickFontLabel);
         quickFontMinus = bigButton("字體 −");
         quickFontPlus = bigButton("字體 ＋");
-        quickFontMinus.setMinWidth(0);
-        quickFontMinus.setMinimumWidth(0);
-        quickFontPlus.setMinWidth(0);
-        quickFontPlus.setMinimumWidth(0);
+        fitSingleLine(quickFontMinus, 16);
+        fitSingleLine(quickFontPlus, 16);
         quickFontMinus.setOnClickListener(v -> applyFontSp(fontSp - 1));
         quickFontPlus.setOnClickListener(v -> applyFontSp(fontSp + 1));
         card.addView(row(quickFontMinus, quickFontPlus));
@@ -3999,13 +4564,23 @@ public class MainActivity extends Activity {
         quickNote = label("點小視窗外任意處關閉。", 13);
         card.addView(quickNote);
 
-        float widthDp = getResources().getDisplayMetrics().widthPixels
-                / getResources().getDisplayMetrics().density;
+        // Card width follows the screen (phone to large reader),
+        // capped so it stays a panel; wrapped in a ScrollView so
+        // short screens (landscape phones) scroll instead of
+        // clipping the bottom rows.
+        int cardWidthDp = Math.round(Math.min(380f,
+                Math.max(240f, screenWidthDp - 24f)));
+        ScrollView cardScroll = new ScrollView(this);
+        cardScroll.addView(card, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT,
+                ScrollView.LayoutParams.WRAP_CONTENT));
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                dp(widthDp < 380 ? 280 : 340),
+                dp(cardWidthDp),
                 FrameLayout.LayoutParams.WRAP_CONTENT);
         cardLp.gravity = Gravity.CENTER;
-        quickOverlay.addView(card, cardLp);
+        cardLp.topMargin = dp(12);
+        cardLp.bottomMargin = dp(12);
+        quickOverlay.addView(cardScroll, cardLp);
         root.addView(quickOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -4191,6 +4766,13 @@ public class MainActivity extends Activity {
             b.setEnabled(!paged);
             if (paged) b.setTextColor(Color.GRAY);
         }
+        if (quickTtsBtn != null) {
+            quickTtsBtn.setText(ttsSpeaking ? "停止朗讀" : "朗讀");
+            quickTtsBtn.setEnabled(!paged && !loading);
+            if (paged || loading)
+                quickTtsBtn.setTextColor(Color.GRAY);
+            else quickTtsBtn.setTextColor(Color.BLACK);
+        }
         quickNote.setText(paged
                 ? "目前是" + (isComic() ? "漫畫" : "PDF 原版")
                         + "（圖片），字體/直橫排/簡轉繁不適用，"
@@ -4258,8 +4840,13 @@ public class MainActivity extends Activity {
     }
 
     private void nextPage() {
+        statsLastActivityAt = System.currentTimeMillis();
+        if (ttsSpeaking) stopTts(false);
         if (isPagedImage()) {
-            if (currentBook.pdfPage < pagedImageTotal() - 1) {
+            if (currentBook.pdfPage >= pagedImageTotal() - 1
+                    && isComic()) {
+                offerNextEpisode();
+            } else if (currentBook.pdfPage < pagedImageTotal() - 1) {
                 currentBook.pdfPage++;
                 pagePanX = 0f; pagePanY = 0f; // keep zoom, recentre
                 progressUserMoved = true;
@@ -4273,6 +4860,8 @@ public class MainActivity extends Activity {
     }
 
     private void prevPage() {
+        statsLastActivityAt = System.currentTimeMillis();
+        if (ttsSpeaking) stopTts(false);
         if (isPagedImage()) {
             if (currentBook.pdfPage > 0) {
                 currentBook.pdfPage--;
@@ -4334,6 +4923,7 @@ public class MainActivity extends Activity {
      *  original and comics use their page numbers. */
     private void jumpToPage(int page) {
         if (currentBook == null) return;
+        statsLastActivityAt = System.currentTimeMillis();
         // v1.12: tapping the progress bar / re-entering the current
         // page number is not a progress change — no stamp, no sync
         // write-back of a restored position.
@@ -4369,6 +4959,7 @@ public class MainActivity extends Activity {
     private void exitApp() {
         if (exiting) return;
         exiting = true;
+        stopTts(false);
         CrashLog.markStable(this); // deliberate exit = clean
         autoSyncHandler.removeCallbacks(autoSyncTask);
         saveProgress();
@@ -4440,6 +5031,9 @@ public class MainActivity extends Activity {
     }
 
     private void closeBookToLibrary() {
+        stopTts(false);
+        flushStats();
+        statsHandler.removeCallbacks(statsTick);
         saveProgress();
         currentBook = null;
         showLibrary();
@@ -4818,6 +5412,12 @@ public class MainActivity extends Activity {
             addBookmarkHere();
         });
         list.addView(add);
+        Button exportBm = bigButton("匯出筆記（書籤＋畫線）");
+        exportBm.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            showExportNotesDialog();
+        });
+        list.addView(exportBm);
         if (marks.isEmpty())
             list.addView(label("尚無書籤。書籤會同步到雲端，"
                     + "其他裝置也看得到。", 15));
@@ -4920,6 +5520,12 @@ public class MainActivity extends Activity {
         List<Annotations.Entry> hls =
                 annotationsForCurrent(Annotations.KIND_HIGHLIGHT);
         final AlertDialog[] holder = new AlertDialog[1];
+        Button exportHl = bigButton("匯出筆記（書籤＋畫線）");
+        exportHl.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            showExportNotesDialog();
+        });
+        list.addView(exportHl);
         if (hls.isEmpty())
             list.addView(label("尚無畫線。閱讀時長按文字並拖選範圍，"
                     + "放開後選色塊或底線顏色。畫線會同步到雲端。", 15));
@@ -5049,6 +5655,306 @@ public class MainActivity extends Activity {
         toast("已畫線（" + Annotations.styleLabel(color, style)
                 + "），同步中…");
         runSync(null);
+    }
+
+    // ---------- reader extras: search / next episode / TTS / notes ----------
+
+    /** Comic finished: offer the next episode of the series
+     *  (same-folder grouping, episode order) instead of making
+     *  the reader go back to the shelf. */
+    private void offerNextEpisode() {
+        if (currentBook == null) return;
+        BookStore.Book next = ReaderExtras.nextEpisode(
+                store.load(), currentBook);
+        if (next == null) {
+            toast("已是本系列最後一集");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("本集看完了")
+                .setMessage("下一集：" + next.title + "\n要直接續讀嗎？")
+                .setPositiveButton("續讀下一集", (d, w) -> {
+                    progressUserMoved = true;
+                    saveProgress();
+                    if (next.uri.isEmpty()) {
+                        toast("下一集還沒下載，開始同步…");
+                        runSyncUser();
+                    } else {
+                        openBook(next);
+                    }
+                })
+                .setNegativeButton("留在本集", null)
+                .show();
+    }
+
+    /** In-book keyword search (text formats + PDF reflow):
+     *  type a word, tap a hit to jump there. */
+    private void showBookSearchDialog() {
+        if (currentBook == null) return;
+        if (isPagedImage()) {
+            toast(isComic()
+                    ? "漫畫是圖片，無法搜尋文字"
+                    : "PDF 原版是圖片，請切換重排模式再搜尋");
+            return;
+        }
+        if (loading || currentRawText == null) {
+            toast("書還在載入，等一下再搜尋");
+            return;
+        }
+        final EditText input = new EditText(this);
+        input.setHint("輸入關鍵字（人名、詞語）");
+        input.setText(lastBookSearchQuery);
+        input.setSelectAllOnFocus(true);
+        input.setSingleLine(true);
+        input.setTextSize(18);
+        int pad = dp(20);
+        input.setPadding(pad, dp(12), pad, dp(12));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("書內搜尋")
+                .setView(input)
+                .setPositiveButton("搜尋", (d, w) -> {
+                    String q = input.getText().toString().trim();
+                    if (q.isEmpty()) {
+                        toast("請先輸入關鍵字");
+                        return;
+                    }
+                    lastBookSearchQuery = q;
+                    showBookSearchResults(q);
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.show();
+        input.requestFocus();
+        input.post(() -> {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                            getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null)
+                imm.showSoftInput(input,
+                        android.view.inputmethod.InputMethodManager
+                                .SHOW_IMPLICIT);
+        });
+    }
+
+    private void showBookSearchResults(String query) {
+        if (currentBook == null || currentRawText == null) return;
+        String shown = displayText(currentRawText);
+        List<ReaderExtras.Hit> hits = ReaderExtras.searchInText(
+                shown, query, 200);
+        LinearLayout list = dialogList();
+        if (hits.isEmpty()) {
+            list.addView(label("找不到「" + query + "」。", 15));
+            listDialog("搜尋結果", list, 0);
+            return;
+        }
+        list.addView(label("找到 " + hits.size() + " 處"
+                + (hits.size() >= 200 ? "（只列前 200 處）" : "")
+                + "，點按跳過去：", 15));
+        final AlertDialog[] holder = new AlertDialog[1];
+        int len = Math.max(1, shown.length());
+        for (ReaderExtras.Hit h : hits) {
+            String pct = String.format(Locale.TAIWAN, "%.0f%%",
+                    h.offset * 100.0 / len);
+            Button b = bigButton("[" + pct + "] " + h.snippet);
+            b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            b.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                jumpToOffset(h.offset);
+            });
+            list.addView(b);
+        }
+        holder[0] = listDialog("搜尋「" + query + "」", list, 0);
+    }
+
+    /** Export bookmarks + highlights of the open book as a
+     *  plain-text file (save / copy / share). */
+    private void showExportNotesDialog() {
+        if (currentBook == null) return;
+        List<Annotations.Entry> bm =
+                annotationsForCurrent(Annotations.KIND_BOOKMARK);
+        List<Annotations.Entry> hl =
+                annotationsForCurrent(Annotations.KIND_HIGHLIGHT);
+        if (bm.isEmpty() && hl.isEmpty()) {
+            toast("這本書還沒有書籤或畫線可匯出");
+            return;
+        }
+        String date = new SimpleDateFormat("yyyy-MM-dd HH:mm",
+                Locale.TAIWAN).format(new Date());
+        final String text = ReaderExtras.notesExport(
+                currentBook.title, bm, hl, date);
+        final String name = ReaderExtras.notesFileName(
+                currentBook.title);
+        LinearLayout list = dialogList();
+        list.addView(label("書籤 " + bm.size() + " 條、畫線 "
+                + hl.size() + " 條，匯出成文字檔：", 15));
+        final AlertDialog[] holder = new AlertDialog[1];
+        Button save = bigButton("儲存成文字檔（選位置）");
+        save.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            pendingNotesText = text;
+            pendingNotesName = name;
+            Intent intent = new Intent(
+                    Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("text/plain");
+            intent.putExtra(Intent.EXTRA_TITLE, name);
+            try {
+                startActivityForResult(intent, REQ_EXPORT_NOTES);
+            } catch (Exception e) {
+                pendingNotesText = null;
+                toast("找不到可儲存的檔案管理程式");
+            }
+        });
+        list.addView(save);
+        Button copy = bigButton("複製到剪貼簿");
+        copy.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            copyToClipboard(name, text);
+            toast("筆記已複製，可貼到其他程式");
+        });
+        list.addView(copy);
+        Button share = bigButton("分享到其他程式");
+        share.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("text/plain");
+            intent.putExtra(Intent.EXTRA_SUBJECT, name);
+            intent.putExtra(Intent.EXTRA_TEXT, text);
+            try {
+                startActivity(Intent.createChooser(
+                        intent, "分享筆記"));
+            } catch (Exception e) {
+                toast("沒有可分享的程式");
+            }
+        });
+        list.addView(share);
+        holder[0] = listDialog("匯出筆記", list, 0);
+    }
+
+    /** TTS toggle: system voice reads from the current page,
+     *  page follows, progress saved as it goes. Manual page
+     *  turns / leaving the book stop it. */
+    private void toggleTts() {
+        if (ttsSpeaking) {
+            stopTts(false);
+            toast("已停止朗讀");
+            return;
+        }
+        if (currentBook == null) return;
+        if (isPagedImage()) {
+            toast(isComic()
+                    ? "漫畫是圖片，無法朗讀"
+                    : "PDF 原版是圖片，請切換重排模式再朗讀");
+            return;
+        }
+        if (loading || currentRawText == null) {
+            toast("書還在載入，等一下再朗讀");
+            return;
+        }
+        String shown = displayText(currentRawText);
+        int start = textView != null
+                ? textView.getCurrentOffset() : currentBook.offset;
+        ttsChunks = ReaderExtras.ttsChunks(shown, start, 400);
+        if (ttsChunks.isEmpty()) {
+            toast("這一頁之後沒有可朗讀的文字");
+            return;
+        }
+        ttsChunkIndex = 0;
+        ttsBook = currentBook;
+        if (tts != null && ttsReady) {
+            startSpeakingChunks();
+            return;
+        }
+        toast("準備語音中…");
+        ttsReady = false;
+        tts = new TextToSpeech(this, status -> {
+            if (status != TextToSpeech.SUCCESS) {
+                ttsReady = false;
+                toast("這台裝置沒有可用的語音引擎，無法朗讀");
+                return;
+            }
+            int r = tts.setLanguage(Locale.TAIWAN);
+            if (r == TextToSpeech.LANG_MISSING_DATA
+                    || r == TextToSpeech.LANG_NOT_SUPPORTED)
+                r = tts.setLanguage(Locale.CHINESE);
+            if (r == TextToSpeech.LANG_MISSING_DATA
+                    || r == TextToSpeech.LANG_NOT_SUPPORTED)
+                toast("語音引擎可能沒有中文語音，朗讀效果有限");
+            tts.setOnUtteranceProgressListener(
+                    new UtteranceProgressListener() {
+                        @Override public void onStart(String id) {}
+                        @Override public void onDone(String id) {
+                            runOnUiThread(() -> {
+                                if (!ttsSpeaking) return;
+                                ttsChunkIndex++;
+                                speakNextChunk();
+                            });
+                        }
+                        @Override public void onError(String id) {
+                            runOnUiThread(() -> {
+                                if (!ttsSpeaking) return;
+                                ttsChunkIndex++;
+                                speakNextChunk();
+                            });
+                        }
+                    });
+            ttsReady = true;
+            if (ttsBook == currentBook && inReader)
+                startSpeakingChunks();
+        });
+    }
+
+    private void startSpeakingChunks() {
+        ttsSpeaking = true;
+        refreshQuickPanel();
+        toast("開始朗讀（快速面板或設定可停止）");
+        speakNextChunk();
+    }
+
+    private void speakNextChunk() {
+        if (!ttsSpeaking || tts == null) return;
+        if (ttsChunks == null
+                || ttsChunkIndex >= ttsChunks.size()) {
+            stopTts(false);
+            toast("朗讀完畢");
+            return;
+        }
+        ReaderExtras.Chunk c = ttsChunks.get(ttsChunkIndex);
+        // Follow along: turn to the chunk's page and save
+        // progress there, without stamping a manual jump sync
+        // on every chunk (saveProgress on stop/close syncs).
+        statsLastActivityAt = System.currentTimeMillis();
+        if (textView != null
+                && c.start >= textView.getCurrentPageEndOffset())
+            textView.goToOffset(c.start);
+        if (currentBook != null && ttsBook == currentBook) {
+            currentBook.offset = c.start;
+            progressUserMoved = true;
+            currentBook.updatedAt = System.currentTimeMillis();
+            store.upsert(currentBook);
+            updateFooter();
+        }
+        tts.speak(c.text, TextToSpeech.QUEUE_FLUSH, null,
+                "habao-" + ttsChunkIndex);
+    }
+
+    private void stopTts(boolean shutdown) {
+        boolean was = ttsSpeaking;
+        ttsSpeaking = false;
+        ttsChunks = null;
+        ttsBook = null;
+        if (tts != null) {
+            try { tts.stop(); } catch (Exception ignored) {}
+            if (shutdown) {
+                try { tts.shutdown(); } catch (Exception ignored) {}
+                tts = null;
+                ttsReady = false;
+            }
+        }
+        if (was) {
+            saveProgress();
+            refreshQuickPanel();
+        }
     }
 
     // ---------- text loading ----------
@@ -6063,6 +6969,23 @@ public class MainActivity extends Activity {
                 showHighlightsDialog();
             });
             header.addView(row(headerToc, headerBookmarks, headerHighlights));
+            Button headerSearch = headerButton("書內搜尋");
+            Button headerTts = headerButton("朗讀／停止");
+            Button headerExport = headerButton("匯出筆記");
+            headerSearch.setOnClickListener(v -> {
+                setSettingsVisible(false);
+                showBookSearchDialog();
+            });
+            headerTts.setOnClickListener(v -> {
+                setSettingsVisible(false);
+                toggleTts();
+            });
+            headerExport.setOnClickListener(v -> {
+                setSettingsVisible(false);
+                showExportNotesDialog();
+            });
+            header.addView(row(headerSearch, headerTts,
+                    headerExport));
         }
         // Manual-sync progress in the sticky header too: pressing the
         // header 同步 button shows feedback without scrolling to the

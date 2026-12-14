@@ -385,6 +385,14 @@ public final class SyncCore {
     public static String progressStateFingerprint(
             List<Record> records, List<Tombstone> tombstones,
             List<Annotations.Entry> annotations) {
+        return progressStateFingerprint(records, tombstones,
+                annotations, null);
+    }
+
+    public static String progressStateFingerprint(
+            List<Record> records, List<Tombstone> tombstones,
+            List<Annotations.Entry> annotations,
+            List<ReadingStats.Entry> stats) {
         List<String> lines = new ArrayList<>();
         if (records != null) for (Record r : records) {
             if (r == null) continue;
@@ -424,6 +432,16 @@ public final class SyncCore {
             fpField(sb, e.color); fpField(sb, e.style);
             fpField(sb, e.createdAt); fpField(sb, e.updatedAt);
             fpField(sb, e.deletedAt);
+            lines.add(sb.toString());
+        }
+        if (stats != null) for (ReadingStats.Entry e : stats) {
+            if (e == null) continue;
+            StringBuilder sb = new StringBuilder("S;");
+            fpField(sb, e.device); fpField(sb, e.date);
+            fpField(sb, e.hash); fpField(sb, e.legacyId);
+            fpField(sb, e.title); fpField(sb, e.format);
+            fpField(sb, e.shelf); fpField(sb, e.size);
+            fpField(sb, e.seconds);
             lines.add(sb.toString());
         }
         java.util.Collections.sort(lines);

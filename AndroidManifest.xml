@@ -1,13 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kang.watermelonreader"
-    android:versionCode="43"
-    android:versionName="1.27">
+    android:versionCode="47"
+    android:versionName="1.28">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <!-- Optional: lets the system-brightness / Settings.System front-light
          pathways be written if the user grants it (all devices, incl. Pubook).
          The app works without it (sysfs/window/overlay fallbacks). -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <!-- Daily update check against GitHub releases (no other
+         network use; cloud sync goes through SAF folders). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Let the sync setup check whether the cloud apps are installed. -->
     <queries>
         <package android:name="com.google.android.apps.docs" />
