@@ -118,6 +118,19 @@ public class FormatParserTest {
                 "fromName fb2.zip");
         check("rar".equals(BookFormats.fromMime("application/vnd.rar")),
                 "fromMime rar");
+        // System error logs are not books (errpro_*.txt imported
+        // as TXT + synced, Kang screenshot); real titles untouched.
+        check(BookFormats.isSystemLogFile("errpro_1007000_09.15.txt")
+                && BookFormats.isSystemLogFile("errpro_1007000_09.15")
+                && BookFormats.isSystemLogFile("crash-log.txt")
+                && BookFormats.isSystemLogFile("tombstone_00")
+                && BookFormats.isSystemLogFile(
+                        "errpro_1__abcdef012345.txt"),
+                "system log names detected");
+        check(!BookFormats.isSystemLogFile("Crash Course 經濟學.txt")
+                && !BookFormats.isSystemLogFile("錯誤紀錄.epub")
+                && !BookFormats.isSystemLogFile("anr的故事.txt"),
+                "real book titles not system logs");
         check(BookFormats.isComic("7z") && BookFormats.isText("txt")
                 && !BookFormats.isText("cbz"), "comic/text classification");
         List<String> names = Arrays.asList(

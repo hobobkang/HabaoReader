@@ -302,6 +302,7 @@ public final class LocalDirs {
         public long size = 0;
         public String hash = "";         // "" if not computed
         public String parentFolder = ""; // series folder, "" if loose
+        public boolean comicFolder = false; // under comic/漫畫
     }
 
     /** Title a candidate file name represents (extension and our

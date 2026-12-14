@@ -31,12 +31,32 @@ public class EpubParser {
         byte[] buf = new byte[8192];
         while ((e = zis.getNextEntry()) != null) {
             if (e.isDirectory()) continue;
+            String name = normalize(e.getName());
+            // Never retain image entries: an image EPUB comic is
+            // hundreds of MB of pages and holding them all OOMs
+            // (Kang 龍狼傳). Text conversion only needs the
+            // small XML/XHTML entries; EpubBook streams pages.
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (!(lower.endsWith(".xml") || lower.endsWith(".opf")
+                    || lower.endsWith(".xhtml")
+                    || lower.endsWith(".html")
+                    || lower.endsWith(".htm")
+                    || lower.endsWith(".ncx")))
+                continue;
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             int n;
             while ((n = zis.read(buf)) > 0) bos.write(buf, 0, n);
-            entries.put(normalize(e.getName()), bos.toByteArray());
+            entries.put(name, bos.toByteArray());
         }
         zis.close();
+        return parseEntries(entries);
+    }
+
+    /** Parse from already-collected small entries (EpubBook
+     *  channel reads). Image entries are neither needed nor
+     *  expected here. */
+    public static Result parseEntries(Map<String, byte[]> entries)
+            throws Exception {
         if (entries.containsKey("META-INF/encryption.xml")) {
             // May still be font obfuscation only; we try anyway and fail later if unreadable.
         }

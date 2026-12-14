@@ -29,6 +29,7 @@ public class CloseSyncService extends Service {
     private boolean running;
     private boolean runAgain;
     private int latestStartId;
+    private volatile SyncManager.SyncHandle currentHandle;
 
     static boolean start(Context context) {
         try {
@@ -74,9 +75,17 @@ public class CloseSyncService extends Service {
             try {
                 BookStore store = new BookStore(this);
                 SyncManager sync = new SyncManager(this, store);
-                SyncManager.Result result = sync.syncProgressOnly();
-                settled = !SyncCore.closeSyncNeedsRetry(
-                        result.ok, sync.hasPendingProgressChanges());
+                SyncManager.SyncHandle handle =
+                        sync.newSyncHandle("關閉進度同步");
+                currentHandle = handle;
+                SyncManager.Result result =
+                        sync.syncProgressOnly(handle);
+                currentHandle = null;
+                settled = !result.cancelled && !result.timedOut
+                        && !result.busy && !result.abandoned
+                        && !SyncCore.closeSyncNeedsRetry(
+                                result.ok,
+                                sync.hasPendingProgressChanges());
             } catch (Exception ignored) {
                 settled = false;
             }
@@ -101,6 +110,12 @@ public class CloseSyncService extends Service {
             stopSelf(latestStartId);
             return;
         }
+    }
+
+    @Override public void onDestroy() {
+        SyncManager.SyncHandle handle = currentHandle;
+        if (handle != null) handle.cancel();
+        super.onDestroy();
     }
 
     private boolean startForegroundQuietly() {

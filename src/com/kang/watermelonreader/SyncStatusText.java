@@ -66,11 +66,15 @@ final class SyncStatusText {
     }
 
     private static String failureReason(String status) {
+        return reasonAfter(status, "同步失敗");
+    }
+
+    private static String reasonAfter(String status, String prefix) {
         if (status == null) return "";
         String s = status.trim();
-        int start = s.indexOf("同步失敗");
+        int start = s.indexOf(prefix);
         if (start < 0) return "";
-        s = s.substring(start + "同步失敗".length());
+        s = s.substring(start + prefix.length());
         if (s.startsWith("：") || s.startsWith(":")) s = s.substring(1);
         int cut = s.indexOf("（雲端 ");
         if (cut >= 0) s = s.substring(0, cut);
@@ -100,7 +104,12 @@ final class SyncStatusText {
             shownFolder = find(FOLDER, status);
 
         StringBuilder sb = new StringBuilder();
-        if (status.contains("同步失敗")) {
+        if (status.contains("同步已取消")) {
+            sb.append("同步已取消");
+            if (time != null && !time.isEmpty()) sb.append("・").append(time);
+            String reason = reasonAfter(status, "同步已取消");
+            if (!reason.isEmpty()) sb.append("\n原因：").append(reason);
+        } else if (status.contains("同步失敗")) {
             sb.append("同步失敗");
             if (time != null && !time.isEmpty()) sb.append("・").append(time);
             String reason = failureReason(status);
@@ -129,7 +138,11 @@ final class SyncStatusText {
      */
     static String feedbackSummary(String text) {
         if (text == null) return "";
-        if (text.startsWith("同步中") || text.startsWith("同步仍在進行"))
+        if (text.startsWith("同步中") || text.startsWith("同步仍在進行")
+                || text.startsWith("下載中")
+                || text.startsWith("正在取消同步")
+                || text.startsWith("下載失敗")
+                || text.startsWith("已下載"))
             return text;
         String time = find(FEEDBACK_TIME, text);
         String summary = summary(text, null, time);

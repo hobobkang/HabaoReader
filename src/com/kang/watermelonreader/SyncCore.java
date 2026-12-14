@@ -59,6 +59,10 @@ public final class SyncCore {
          *  Synced in the progress JSON (old versions ignore it),
          *  so a downloaded copy groups like the original. */
         public String sourceFolder = "";
+        /** Found under a comic/manga/漫畫 folder: automatic
+         *  comic shelf regardless of format (manual shelf
+         *  wins). Synced; old versions ignore it. */
+        public boolean comicFolder = false;
         /** Local file present on this device (set by the Android layer). */
         public boolean hasLocalFile = false;
         /** Local file could not be read (set by the Android layer). */
@@ -74,6 +78,7 @@ public final class SyncCore {
             r.updatedAt = updatedAt; r.cloudFile = cloudFile;
             r.shelf = shelf; r.shelfUpdatedAt = shelfUpdatedAt;
             r.sourceFolder = sourceFolder;
+            r.comicFolder = comicFolder;
             r.hasLocalFile = hasLocalFile; r.localUnreadable = localUnreadable;
             return r;
         }
@@ -131,6 +136,15 @@ public final class SyncCore {
         public int excludedFromCloud = 0;
         /** Comic-shelf groups excluded by 漫畫完全不同步. */
         public int excludedComics = 0;
+        /** Titles excluded by 漫畫完全不同步 (for explicit
+         *  per-book download prompts; count alone hid why a
+         *  tapped 未下載 comic never arrived). */
+        public final List<String> excludedTitles = new ArrayList<>();
+        /** Merged records with no local file AND no cloud book
+         *  file: sync cannot download these (cloud holds only
+         *  the progress record). Previously silent, so a tapped
+         *  未下載 book just stayed 未下載 after 同步完成. */
+        public final List<Record> noCloudFile = new ArrayList<>();
     }
 
     /**
@@ -159,6 +173,7 @@ public final class SyncCore {
          *  no shelf and fall back to the format rule. */
         public String shelf = "";
         public long shelfUpdatedAt = 0;
+        public boolean comicFolder = false;
         public long deletedAt = 0;
         public long restoredAt = 0;
 
@@ -172,6 +187,7 @@ public final class SyncCore {
             r.title = title; r.format = format; r.size = size;
             r.cloudFile = cloudFile;
             r.shelf = shelf; r.shelfUpdatedAt = shelfUpdatedAt;
+            r.comicFolder = comicFolder;
             return r;
         }
 
@@ -183,6 +199,7 @@ public final class SyncCore {
             t.title = r.title; t.format = r.format; t.size = r.size;
             t.cloudFile = r.cloudFile;
             t.shelf = r.shelf; t.shelfUpdatedAt = r.shelfUpdatedAt;
+            t.comicFolder = r.comicFolder;
             t.deletedAt = deletedAt;
             return t;
         }
@@ -225,15 +242,35 @@ public final class SyncCore {
         return explicitlyAdded ? SCAN_REVIVE : SCAN_SUPPRESS;
     }
 
+    /** 漫畫完全不同步 default (Kang): ON for a fresh install
+     *  (comic files are large); an existing install that never
+     *  touched the switch keeps the old default OFF, and a
+     *  stored choice is never overwritten. stored=null means
+     *  the pref was never written. */
+    public static boolean resolveComicNoSync(Boolean stored,
+                                             boolean existingInstall) {
+        if (stored != null) return stored;
+        return !existingInstall;
+    }
+
     /** Effective shelf is the comic shelf (manual move wins). */
     public static boolean isComicShelf(Record r) {
         return r != null && BookFormats.SHELF_COMIC.equals(
-                BookFormats.shelfOf(r.format, r.shelf));
+                BookFormats.shelfOf(r.format, r.shelf,
+                        r.comicFolder));
+    }
+
+    /** System error/crash log masquerading as a book (errpro_*.txt
+     *  etc.): never synced, cleaned up like a deletion. */
+    public static boolean isSystemLogRecord(Record r) {
+        return r != null && (BookFormats.isSystemLogFile(r.title)
+                || BookFormats.isSystemLogFile(r.cloudFile));
     }
 
     public static boolean isComicShelf(Tombstone t) {
         return t != null && BookFormats.SHELF_COMIC.equals(
-                BookFormats.shelfOf(t.format, t.shelf));
+                BookFormats.shelfOf(t.format, t.shelf,
+                        t.comicFolder));
     }
 
     /** Is this bookmark/highlight for a comic-shelf book? Uses
@@ -242,9 +279,10 @@ public final class SyncCore {
     public static boolean isComicAnnotation(Annotations.Entry e,
                                             List<Record> known) {
         if (e == null) return false;
-        if (!e.shelf.isEmpty())
+        if (!e.shelf.isEmpty() || e.comicFolder)
             return BookFormats.SHELF_COMIC.equals(
-                    BookFormats.shelfOf(e.format, e.shelf));
+                    BookFormats.shelfOf(e.format, e.shelf,
+                            e.comicFolder));
         if (known != null) {
             Record probe = new Record();
             probe.hash = e.hash; probe.legacyId = e.legacyId;
@@ -282,6 +320,7 @@ public final class SyncCore {
                 c.title = t.title; c.format = t.format; c.size = t.size;
                 c.cloudFile = t.cloudFile;
                 c.shelf = t.shelf; c.shelfUpdatedAt = t.shelfUpdatedAt;
+                c.comicFolder = t.comicFolder;
                 c.deletedAt = t.deletedAt; c.restoredAt = t.restoredAt;
                 out.add(c);
             } else {
@@ -297,6 +336,7 @@ public final class SyncCore {
                     found.shelf = t.shelf;
                     found.shelfUpdatedAt = t.shelfUpdatedAt;
                 }
+                found.comicFolder |= t.comicFolder;
                 found.deletedAt = Math.max(found.deletedAt, t.deletedAt);
                 found.restoredAt = Math.max(found.restoredAt, t.restoredAt);
             }
@@ -407,6 +447,7 @@ public final class SyncCore {
             fpField(sb, r.cloudFile); fpField(sb, r.shelf);
             fpField(sb, r.shelfUpdatedAt);
             fpField(sb, r.sourceFolder);
+            fpField(sb, r.comicFolder);
             lines.add(sb.toString());
         }
         if (tombstones != null) for (Tombstone t : tombstones) {
@@ -416,6 +457,7 @@ public final class SyncCore {
             fpField(sb, t.title); fpField(sb, t.format);
             fpField(sb, t.size); fpField(sb, t.cloudFile);
             fpField(sb, t.shelf); fpField(sb, t.shelfUpdatedAt);
+            fpField(sb, t.comicFolder);
             fpField(sb, t.deletedAt); fpField(sb, t.restoredAt);
             lines.add(sb.toString());
         }
@@ -426,6 +468,7 @@ public final class SyncCore {
             fpField(sb, e.hash); fpField(sb, e.legacyId);
             fpField(sb, e.title); fpField(sb, e.format);
             fpField(sb, e.size); fpField(sb, e.shelf);
+            fpField(sb, e.comicFolder);
             fpField(sb, e.offset); fpField(sb, e.endOffset);
             fpField(sb, e.pdfPage); fpField(sb, e.pdfTotal);
             fpField(sb, e.textLen); fpField(sb, e.quote);
@@ -441,6 +484,8 @@ public final class SyncCore {
             fpField(sb, e.hash); fpField(sb, e.legacyId);
             fpField(sb, e.title); fpField(sb, e.format);
             fpField(sb, e.shelf); fpField(sb, e.size);
+            fpField(sb, e.sourceFolder);
+            fpField(sb, e.comicFolder);
             fpField(sb, e.seconds);
             lines.add(sb.toString());
         }
@@ -736,6 +781,49 @@ public final class SyncCore {
     }
 
     /**
+     * Is this cloud-folder child the books/ folder — including the
+     * renamed duplicates providers create when two devices create
+     * "books" at the same time (Kang 2026-12-14: Google Drive
+     * showed "books" AND "books (1)", each holding some of the
+     * uploaded books, and the old exact-name check never read the
+     * "(1)" folder, so those books looked missing). Only the
+     * provider's own duplicate suffixes count: "books",
+     * "books (1)", "books (2)", ..., "books (copy)". A user's own
+     * "books 2024" or "my books" folder in the sync root is NOT
+     * adopted. Case-insensitive: providers that fold case would
+     * treat "Books" as the same folder anyway.
+     */
+    public static boolean isBooksDirName(String name) {
+        return booksDirRank(name) >= 0;
+    }
+
+    /**
+     * Upload-target preference among books/ folders: the exact
+     * "books" wins (0), then the lowest duplicate suffix, so new
+     * uploads consolidate into one folder while every duplicate
+     * is still read (merged) on download. -1 = not a books folder.
+     */
+    public static int booksDirRank(String name) {
+        if (name == null) return -1;
+        String n = name.trim().toLowerCase(Locale.ROOT);
+        if (n.equals("books")) return 0;
+        if (!n.startsWith("books (") || !n.endsWith(")")) return -1;
+        String inner = n.substring(7, n.length() - 1).trim();
+        if (inner.equals("copy")) return Integer.MAX_VALUE;
+        if (inner.isEmpty()) return -1;
+        for (int i = 0; i < inner.length(); i++)
+            if (!Character.isDigit(inner.charAt(i))) return -1;
+        try {
+            long v = Long.parseLong(inner);
+            if (v <= 0) return -1;
+            return v >= Integer.MAX_VALUE
+                    ? Integer.MAX_VALUE - 1 : (int) v;
+        } catch (NumberFormatException e) {
+            return Integer.MAX_VALUE - 1;
+        }
+    }
+
+    /**
      * Records synthesised from cloud book files that no progress-JSON
      * entry accounts for (e.g. the uploading device wrote the book
      * file but its JSON write failed, or the JSON was lost). Without
@@ -748,6 +836,7 @@ public final class SyncCore {
         List<Record> orphans = new ArrayList<>();
         if (cloudFiles == null) return orphans;
         for (String name : cloudFiles) {
+            if (BookFormats.isSystemLogFile(name)) continue;
             String prefix = hashPrefixOfCloudFile(name);
             if (prefix == null) continue;
             boolean accounted = false;
@@ -924,6 +1013,11 @@ public final class SyncCore {
             // it); the progress winner's value stands when set.
             if (m.sourceFolder.isEmpty() && !r.sourceFolder.isEmpty())
                 m.sourceFolder = r.sourceFolder;
+            // Comic-folder hint: any copy found under a comic
+            // folder shelves it as a comic everywhere (manual
+            // move still wins); old records without the field
+            // never clear it.
+            m.comicFolder |= r.comicFolder;
             m.hasLocalFile |= r.hasLocalFile;
             m.localUnreadable |= r.localUnreadable;
         }
@@ -1008,6 +1102,37 @@ public final class SyncCore {
     }
 
     /**
+     * Reattach a pre-clear snapshot record to the same book after
+     * 「清空書庫並重新掃描」: the fresh record (rescanned file,
+     * cloud record, manual re-open) carries the current file
+     * identity, the snapshot carries the reading progress /
+     * manual shelf / cloud file name that clearing the local
+     * library must not lose (comic-no-sync progress exists
+     * nowhere else). Progress resolves by the usual winner
+     * guards, so a fresh record with genuinely newer progress
+     * (e.g. from the cloud) still wins, and a fresh zero-progress
+     * rescan record (mtime-stamped) never erases real progress.
+     * Fresh title / source folder win when known: the rescan is
+     * ground truth for where the file lives now.
+     */
+    public static Record restoreClearedSnapshot(Record fresh,
+                                                Record snapshot) {
+        if (fresh == null) return snapshot == null ? null
+                : snapshot.copy();
+        if (snapshot == null) return fresh.copy();
+        List<Record> both = new ArrayList<>();
+        both.add(fresh);
+        both.add(snapshot);
+        Record m = mergeGroup(both);
+        if (!fresh.title.isEmpty()) m.title = fresh.title;
+        if (!fresh.sourceFolder.isEmpty())
+            m.sourceFolder = fresh.sourceFolder;
+        if (!fresh.format.isEmpty()) m.format = fresh.format;
+        if (fresh.size > 0) m.size = fresh.size;
+        return m;
+    }
+
+    /**
      * Plan one sync round as a UNION merge (v1.10): every distinct
      * book on either side survives; records of the same book under
      * different identity keys (content hash / legacy id / cloud file)
@@ -1076,7 +1201,8 @@ public final class SyncCore {
                 probe.cloudFile = name;
                 String prefix = hashPrefixOfCloudFile(name);
                 if (prefix != null) probe.id = "cloud:" + prefix;
-                if (effectiveTombstone(tombs, probe) != null
+                if ((effectiveTombstone(tombs, probe) != null
+                        || BookFormats.isSystemLogFile(name))
                         && !plan.cloudFilesToDelete.contains(name))
                     plan.cloudFilesToDelete.add(name);
             }
@@ -1098,8 +1224,27 @@ public final class SyncCore {
                 if (isRemote.get(all.indexOf(r))) remoteGroup.add(r);
                 else localGroup.add(r);
             }
+            if (isSystemLogRecord(merged)) {
+                // Already-imported system log: drop it from the
+                // merged library and delete its cloud file, so
+                // every device cleans up on its next sync and it
+                // is never uploaded/downloaded again.
+                plan.deletedTitles.add(merged.title);
+                if (!remoteGroup.isEmpty()) plan.deletedFromCloud++;
+                String inCloudSys = findCloudFile(merged, cloudFiles);
+                if (inCloudSys != null
+                        && !plan.cloudFilesToDelete.contains(inCloudSys))
+                    plan.cloudFilesToDelete.add(inCloudSys);
+                if (!merged.cloudFile.isEmpty() && cloudFiles != null
+                        && cloudFiles.contains(merged.cloudFile)
+                        && !plan.cloudFilesToDelete
+                                .contains(merged.cloudFile))
+                    plan.cloudFilesToDelete.add(merged.cloudFile);
+                continue;
+            }
             if (excludeComics && isComicShelf(merged)) {
                 plan.excludedComics++;
+                plan.excludedTitles.add(merged.title);
                 if (!remoteGroup.isEmpty()) plan.excludedFromCloud++;
                 continue;
             }
@@ -1185,6 +1330,11 @@ public final class SyncCore {
                 plan.downloads.add(merged);
             } else if (merged.localUnreadable) {
                 plan.skipped.add(merged);
+            } else {
+                // Cloud-only record, no book file in the cloud:
+                // nothing to download. Record it so the UI can
+                // say so instead of reporting plain success.
+                plan.noCloudFile.add(merged);
             }
         }
         plan.merged.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));

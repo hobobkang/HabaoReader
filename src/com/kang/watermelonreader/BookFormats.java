@@ -28,12 +28,57 @@ public class BookFormats {
     }
 
     /** Effective shelf: a manual reclassification (long-press
-     *  移到書籍櫃/漫畫櫃) wins over the automatic format rule. */
+     *  移到書籍櫃/漫畫櫃) wins over the automatic rules. */
     public static String shelfOf(String format, String manualShelf) {
+        return shelfOf(format, manualShelf, false);
+    }
+
+    /** Effective shelf with the local-path hint (Kang): a book
+     *  found under a comic/manga/漫畫 folder is a comic even
+     *  when its format (MOBI/PDF/EPUB...) would default to the
+     *  book shelf. A manual reclassification still wins, so a
+     *  book deliberately moved to 書籍櫃 stays there. */
+    public static String shelfOf(String format, String manualShelf,
+                                 boolean comicFolder) {
         if (SHELF_BOOK.equals(manualShelf)
                 || SHELF_COMIC.equals(manualShelf))
             return manualShelf;
+        if (comicFolder) return SHELF_COMIC;
         return autoShelf(format);
+    }
+
+    /** One folder name says "comics live here": comic / comics /
+     *  manga / 漫畫 / 漫画 anywhere in the name (comic, Comics,
+     *  My Comics, 漫畫收藏...). */
+    public static boolean isComicFolderName(String folder) {
+        if (folder == null) return false;
+        String f = folder.trim().toLowerCase(Locale.ROOT);
+        return f.contains("comic") || f.contains("manga")
+                || f.contains("漫畫") || f.contains("漫画");
+    }
+
+    /** Any segment of a folder path is a comic folder. Accepts
+     *  SAF document ids (primary:comic/伊藤潤二) and plain
+     *  paths; the caller passes the folder path only, so a
+     *  file name containing "comic" never counts. */
+    public static boolean hasComicFolder(String folderPath) {
+        if (folderPath == null) return false;
+        String p = folderPath.replace('\\', '/');
+        for (String seg : p.split("/")) {
+            int colon = seg.indexOf(':');
+            if (colon >= 0) seg = seg.substring(colon + 1);
+            if (isComicFolderName(seg)) return true;
+        }
+        return false;
+    }
+
+    /** Comic-folder hint from a file's document id / path:
+     *  every segment except the file name itself. */
+    public static boolean comicFolderOfFilePath(String filePath) {
+        if (filePath == null) return false;
+        String p = filePath.replace('\\', '/');
+        int slash = p.lastIndexOf('/');
+        return slash > 0 && hasComicFolder(p.substring(0, slash));
     }
 
     public static boolean isComic(String format) {
@@ -48,6 +93,37 @@ public class BookFormats {
         return format != null && !format.isEmpty()
                 && !"pdf".equals(format) && !isComic(format)
                 && !"doc".equals(format);
+    }
+
+    /**
+     * System error/crash log files (Kang screenshot: an
+     * errpro_1007000_09.15.txt Android error record sitting in
+     * the scanned folder was imported as a TXT book and synced).
+     * These are never books: scan/import skips them, sync never
+     * uploads/downloads them, and already-imported records are
+     * cleaned up. Matches a file name, a display title (extension
+     * already stripped) or our cloud name (title__hash12.ext).
+     * Deliberately narrow prefixes so real books named e.g.
+     * "Crash Course..." or "錯誤紀錄" are untouched.
+     */
+    public static boolean isSystemLogFile(String name) {
+        if (name == null) return false;
+        String base = name.replace('\\', '/');
+        base = base.substring(base.lastIndexOf('/') + 1)
+                .toLowerCase(Locale.ROOT);
+        return base.startsWith("errpro_") || base.startsWith("errpro.")
+                || base.startsWith("errpro-")
+                || base.startsWith("crash-log")
+                || base.startsWith("crash_log")
+                || base.startsWith("crashlog")
+                || base.startsWith("tombstone_")
+                || base.startsWith("tombstone.")
+                || base.startsWith("anr_") || base.startsWith("anr.")
+                || base.startsWith("logcat_")
+                || base.startsWith("logcat.")
+                || base.startsWith(".trashed-")
+                || base.contains("_crash@")
+                || base.equals("traces.txt") || base.equals("traces");
     }
 
     public static boolean isSupported(String format) {

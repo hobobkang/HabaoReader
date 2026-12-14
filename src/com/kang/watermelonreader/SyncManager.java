@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.CancellationSignal;
+import android.os.OperationCanceledException;
 import android.provider.DocumentsContract;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -12,6 +14,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Cross-device sync of book files + reading progress via a user-chosen
@@ -63,17 +69,86 @@ public class SyncManager {
      *  service and the retry job each own a SyncManager, but
      *  their cloud writes must never interleave (a stale
      *  progress-only snapshot must not land after a newer
-     *  full-sync write). */
-    private static final Object SYNC_LOCK = new Object();
+     *  full-sync write). An OperationGate (not synchronized) so a
+     *  new sync can see WHO holds it, how long that operation has
+     *  been silent, and return a busy/timeout result instead of
+     *  queueing behind a hung provider call forever (Kang:
+     *  同步等待 245 秒雲端無回應). The calling thread acquires the
+     *  permit and transfers it to the worker, which releases it
+     *  when it unwinds; a ReentrantLock cannot be unlocked by a
+     *  non-owner thread and crashed v1.29 with
+     *  IllegalMonitorStateException at worker exit. */
+    private static final SyncOperation.OperationGate
+            SYNC_OPERATION_GATE = new SyncOperation.OperationGate();
+    /** Serialises original-library scans / relocation / duplicate
+     *  checks against the scan inside a full sync. */
+    private static final ReentrantLock SCAN_LOCK =
+            new ReentrantLock();
+    private static final AtomicReference<SyncOperation.Control>
+            ACTIVE_SYNC = new AtomicReference<>();
+    private static final AtomicReference<SyncOperation.Control>
+            ACTIVE_SCAN = new AtomicReference<>();
+    private static final ThreadLocal<SyncOperation.Control>
+            CURRENT_OPERATION = new ThreadLocal<>();
+    private static final ThreadLocal<ProgressListener>
+            CURRENT_PROGRESS = new ThreadLocal<>();
+    private static volatile String lastScanFailure = "";
+    private static final Object PENDING_CLEANUP_LOCK = new Object();
 
     private final Context ctx;
     private final BookStore store;
     private final SharedPreferences prefs;
 
+    /**
+     * Handle for one sync operation, held by whoever started it
+     * (MainActivity / close-sync service / retry job) so exactly
+     * that operation can be cancelled and its current step shown.
+     */
+    public static final class SyncHandle {
+        private final SyncOperation.Control control;
+
+        private SyncHandle(String kind) {
+            control = new SyncOperation.Control(kind);
+        }
+
+        /** User pressed 取消同步. */
+        public void cancel() { control.cancel(false); }
+
+        public boolean isCancelRequested() {
+            return control.isCancelRequested();
+        }
+
+        public boolean isTimedOut() { return control.isTimedOut(); }
+
+        public SyncOperation.Info info() { return control.info(); }
+    }
+
+    public SyncHandle newSyncHandle(String kind) {
+        return new SyncHandle(kind);
+    }
+
+    /** Snapshot of the sync operation currently holding the cloud
+     *  lock, or null. Lets the UI name the stuck step instead of
+     *  only counting elapsed seconds. */
+    public SyncOperation.Info currentSyncInfo() {
+        SyncOperation.Control c = ACTIVE_SYNC.get();
+        return c == null ? null : c.info();
+    }
+
+    public SyncOperation.Info currentScanInfo() {
+        SyncOperation.Control c = ACTIVE_SCAN.get();
+        return c == null ? null : c.info();
+    }
+
+    /** Why the last standalone scan failed (timeout/cancel/busy),
+     *  plain language; empty when it did not fail that way. */
+    public String getLastScanFailure() { return lastScanFailure; }
+
     public SyncManager(Context ctx, BookStore store) {
         this.ctx = ctx.getApplicationContext();
         this.store = store;
         this.prefs = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        seedComicNoSyncDefault();
         migrateLocalDirs();
     }
 
@@ -189,11 +264,34 @@ public class SyncManager {
      *  (Kang): reading-stats seconds still sync across
      *  devices, so total reading time stays complete. Comics already
      *  in the cloud are left untouched (never auto-deleted).
-     *  Default off = sync everything as before. Per-device
+     *  Default ON for fresh installs (existing installs and
+     *  stored choices are preserved). Per-device
      *  setting; local comic records/progress are kept, so
      *  turning it back off resumes normal comic sync. */
     public boolean isComicNoSync() {
-        return safePrefBool("comicNoSync");
+        try {
+            if (prefs.contains("comicNoSync"))
+                return prefs.getBoolean("comicNoSync", false);
+        } catch (ClassCastException ignored) {}
+        return true; // fresh-install default; see seed below
+    }
+
+    /** Seed 漫畫完全不同步 once, before migrateLocalDirs writes
+     *  any settings: a brand-new install (no settings, no book
+     *  data) defaults ON; an existing install that never set
+     *  it keeps the old OFF default; a stored choice is never
+     *  overwritten. */
+    private void seedComicNoSyncDefault() {
+        try {
+            if (prefs.contains("comicNoSync")) return;
+            boolean existing = !prefs.getAll().isEmpty()
+                    || !ctx.getSharedPreferences("books",
+                            Context.MODE_PRIVATE)
+                            .getAll().isEmpty();
+            prefs.edit().putBoolean("comicNoSync",
+                    SyncCore.resolveComicNoSync(null, existing))
+                    .apply();
+        } catch (Exception ignored) {}
     }
 
     public void setComicNoSync(boolean on) {
@@ -298,9 +396,9 @@ public class SyncManager {
             String name = getFolderDisplayName(uri);
             if (name != null && !name.isEmpty()) return name;
         } else {
-            try (Cursor c = ctx.getContentResolver().query(uri,
+            try (Cursor c = queryCancellable(uri,
                     new String[]{DocumentsContract.Document
-                            .COLUMN_DISPLAY_NAME}, null, null, null)) {
+                            .COLUMN_DISPLAY_NAME}, null)) {
                 if (c != null && c.moveToFirst() && !c.isNull(0)
                         && !c.getString(0).isEmpty())
                     return c.getString(0);
@@ -438,9 +536,9 @@ public class SyncManager {
         try {
             String docId = DocumentsContract.getTreeDocumentId(tree);
             Uri docUri = DocumentsContract.buildDocumentUriUsingTree(tree, docId);
-            Cursor c = ctx.getContentResolver().query(docUri,
+            Cursor c = queryCancellable(docUri,
                     new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
-                    null, null, null);
+                    null);
             if (c != null) {
                 try {
                     if (c.moveToFirst() && !c.isNull(0)) return c.getString(0);
@@ -458,6 +556,14 @@ public class SyncManager {
     }
 
     private void setStatus(String s) {
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        // An abandoned worker (caller already reported cancel/
+        // timeout and stopped waiting) must not overwrite that
+        // status when its provider call finally returns.
+        if (c != null && c.isAbandoned()) return;
+        if (c != null && c.isCancelRequested()
+                && s != null && !s.contains("已取消")
+                && !s.contains("逾時")) return;
         prefs.edit().putString("lastSyncStatus", s).apply();
     }
 
@@ -471,9 +577,42 @@ public class SyncManager {
     }
 
     private static void stage(ProgressListener l, int percent, String stage) {
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        if (c != null) c.beginStep(percent, stage);
         if (l != null) {
             try { l.onStage(percent, stage); } catch (Exception ignored) {}
         }
+    }
+
+    /** Name the exact sub-step about to block on the provider
+     *  (列舉雲端資料夾 / 讀取進度檔 / 建立雲端檔案…), so a timeout
+     *  or cancel can say where it stuck instead of only showing
+     *  a broad stage. Keeps the current percent. */
+    private static void beginStep(String label) {
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        if (c == null) return;
+        c.beginStep(label);
+        ProgressListener l = CURRENT_PROGRESS.get();
+        if (l != null) {
+            try { l.onStage(c.percent(), label); }
+            catch (Exception ignored) {}
+        }
+    }
+
+    private static void heartbeat() {
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        if (c != null) c.heartbeat();
+    }
+
+    private static void checkpoint()
+            throws SyncOperation.CancelledException {
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        if (c != null) c.checkpoint();
+    }
+
+    private static boolean operationCancelled() {
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        return c != null && c.isCancelRequested();
     }
 
     /** Original-library scan progress (Kang): hashing a folder of
@@ -488,51 +627,78 @@ public class SyncManager {
     /** Outcome of one sync round, for the UI summary + applying newer
      *  cloud progress to the book currently being read. */
     public static class Result {
-        public String status = "";
-        public boolean ok = false;
-        public int uploaded = 0;
-        public int downloaded = 0;
-        public int deleted = 0;       // books removed by tombstone
-        public int deleteFailed = 0;  // cloud files not yet deleted
-        public final List<String> deletedTitles = new ArrayList<>();
-        public int progressUpdated = 0;
-        public int excludedComics = 0; // 漫畫完全不同步 skipped
+        public volatile String status = "";
+        public volatile boolean ok = false;
+        /** User pressed 取消同步. */
+        public volatile boolean cancelled = false;
+        /** A step produced no progress for the inactivity limit. */
+        public volatile boolean timedOut = false;
+        /** Another operation still holds the cloud lock; this one
+         *  never started (retry later instead of queueing). */
+        public volatile boolean busy = false;
+        /** Caller stopped waiting while the worker was still
+         *  blocked inside a provider call. The worker stops at
+         *  its next checkpoint; a retry reconciles anything the
+         *  provider eventually completed. */
+        public volatile boolean abandoned = false;
+        /** Exact step that was stuck when cancelled/timed out. */
+        public volatile String stuckStep = "";
+        public volatile int uploaded = 0;
+        public volatile int downloaded = 0;
+        public volatile int deleted = 0;       // books removed by tombstone
+        public volatile int deleteFailed = 0;  // cloud files not yet deleted
+        public final List<String> deletedTitles =
+                Collections.synchronizedList(new ArrayList<>());
+        public volatile int progressUpdated = 0;
+        public volatile int excludedComics = 0; // 漫畫完全不同步 skipped
+        /** Per-book reasons a 未下載 book stayed undownloaded
+         *  (《title》reason): cloud record without a book file,
+         *  proven-bad cloud file skipped, 漫畫完全不同步, or a
+         *  transfer error. Shown when the user taps that book;
+         *  sync must not report plain success while these exist. */
+        public final List<String> downloadFailures =
+                Collections.synchronizedList(new ArrayList<>());
         // Diagnostics (v1.7): distinguish "cloud empty" from "already
         // local" from "listing/parse failed" when downloads are 0.
-        public int cloudRootEntries = 0;
-        public int cloudBooks = 0;      // records in progress JSON
-        public int cloudFiles = 0;      // book files in cloud listing
-        public int cloudOrphans = 0;    // cloud files without JSON entry
-        public int cloudProgressFiles = 0; // progress JSON copies found
-        public int localBooks = 0;
-        public int localUnreadable = 0;
-        public int plannedUploads = 0;
-        public int plannedDownloads = 0;
-        public int uploadUnconfirmed = 0;
-        public final List<String> skippedTitles = new ArrayList<>();
+        public volatile int cloudRootEntries = 0;
+        public volatile int cloudBooks = 0;      // records in progress JSON
+        public volatile int cloudFiles = 0;      // book files in cloud listing
+        public volatile int cloudOrphans = 0;    // cloud files without JSON entry
+        public volatile int cloudProgressFiles = 0; // progress JSON copies found
+        public volatile int localBooks = 0;
+        public volatile int localUnreadable = 0;
+        public volatile int plannedUploads = 0;
+        public volatile int plannedDownloads = 0;
+        public volatile int uploadUnconfirmed = 0;
+        public final List<String> skippedTitles =
+                Collections.synchronizedList(new ArrayList<>());
         // v1.11 diagnostics: which progress files were seen (with
         // modification times), which books took cloud progress, and
         // which newer cloud progress was deliberately not applied.
-        public final List<String> progressFileDetails = new ArrayList<>();
-        public final List<String> progressUpdatedTitles = new ArrayList<>();
-        public final List<String> progressNotApplied = new ArrayList<>();
+        public final List<String> progressFileDetails =
+                Collections.synchronizedList(new ArrayList<>());
+        public final List<String> progressUpdatedTitles =
+                Collections.synchronizedList(new ArrayList<>());
+        public final List<String> progressNotApplied =
+                Collections.synchronizedList(new ArrayList<>());
         // v1.12: per-book cloud-vs-local merge decisions, and
         // identity fingerprints so two devices can prove they are
         // really syncing the same folder/file — Drive allows
         // duplicate names, so "HabaoSync1" on both screens does not
         // prove it (Kang's Test/HabaoSync/HabaoSync1 saga).
-        public final List<String> progressDecisions = new ArrayList<>();
-        public String syncFolderName = "";
-        public String syncFolderFingerprint = "";
+        public final List<String> progressDecisions =
+                Collections.synchronizedList(new ArrayList<>());
+        public volatile String syncFolderName = "";
+        public volatile String syncFolderFingerprint = "";
         // v1.13 SAF identity diagnostics: full authority, tree URI
         // type, masked root documentId and its parsed Drive doc=
         // part (comparable across devices, unlike fingerprints).
-        public String safAuthority = "";
-        public String safTreeType = "";
-        public String safRootDocIdMasked = "";
-        public String safRootDriveDocMasked = "";
-        public String ownProgressFile = "";
-        public String note = ""; // e.g. local-dir fallback explanation
+        public volatile String safAuthority = "";
+        public volatile String safTreeType = "";
+        public volatile String safRootDocIdMasked = "";
+        public volatile String safRootDriveDocMasked = "";
+        public volatile String ownProgressFile = "";
+        public volatile String note = ""; // e.g. local-dir fallback explanation
     }
 
     // ---------- SAF helpers ----------
@@ -548,23 +714,112 @@ public class SyncManager {
          *  becomes one giant series. */
         String parentName = "";
         boolean inSubfolder = false;
+        /** Some ancestor folder (added root included) is a
+         *  comic/manga/漫畫 folder: auto comic shelf even
+         *  for MOBI/PDF/EPUB (Kang: MOBI under comic/). */
+        boolean comicFolder = false;
     }
 
-    private List<Child> listChildren(Uri tree, String parentDocId) throws Exception {
+    /** InputStream whose close also unregisters it from the
+     *  operation control. Cancelling closes the wrapper from
+     *  another thread, which is the only lever available against
+     *  a provider stream blocked in read(). */
+    private static final class RegisteredInputStream
+            extends FilterInputStream {
+        private final SyncOperation.Control control;
+        private boolean closed = false;
+
+        RegisteredInputStream(InputStream in,
+                              SyncOperation.Control control) {
+            super(in);
+            this.control = control;
+        }
+
+        @Override public synchronized void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            if (control != null) control.unregister(this);
+            super.close();
+        }
+    }
+
+    private static final class RegisteredOutputStream
+            extends FilterOutputStream {
+        private final SyncOperation.Control control;
+        private boolean closed = false;
+
+        RegisteredOutputStream(OutputStream out,
+                               SyncOperation.Control control) {
+            super(out);
+            this.control = control;
+        }
+
+        @Override public synchronized void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            if (control != null) control.unregister(this);
+            super.close();
+        }
+    }
+
+    /**
+     * ContentResolver.query with a CancellationSignal wired to the
+     * current operation, so 取消同步／逾時 can actually interrupt a
+     * provider that never answers a listing (the 245-second hang).
+     * The returned cursor is registered for close-on-cancel;
+     * callers close it as usual.
+     */
+    private Cursor queryCancellable(Uri uri, String[] projection,
+                                    String stepLabel) throws Exception {
+        checkpoint();
+        if (stepLabel != null) beginStep(stepLabel);
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        CancellationSignal signal = c == null
+                ? null : new CancellationSignal();
+        Runnable cancelAction = signal == null ? null
+                : c.registerCancelAction(signal::cancel);
+        try {
+            Cursor cursor = ctx.getContentResolver().query(uri,
+                    projection, null, null, null, signal);
+            checkpoint();
+            if (cursor != null && c != null) c.register(cursor);
+            heartbeat();
+            return cursor;
+        } catch (OperationCanceledException e) {
+            checkpoint(); // rethrows as CancelledException
+            throw e;
+        } finally {
+            if (c != null && cancelAction != null)
+                c.unregisterCancelAction(cancelAction);
+        }
+    }
+
+    private List<Child> listChildren(Uri tree, String parentDocId)
+            throws Exception {
+        return listChildren(tree, parentDocId, "列舉資料夾…");
+    }
+
+    private List<Child> listChildren(Uri tree, String parentDocId,
+                                     String stepLabel) throws Exception {
         List<Child> out = new ArrayList<>();
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
                 tree, parentDocId);
-        Cursor c = ctx.getContentResolver().query(childrenUri, new String[]{
+        Cursor c = queryCancellable(childrenUri, new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
                 DocumentsContract.Document.COLUMN_SIZE,
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED},
-                null, null, null);
+                stepLabel);
         if (c == null)
             throw new IOException("資料夾列舉失敗（provider 未回傳資料）");
         try {
+            int rows = 0;
             while (c.moveToNext()) {
+                if ((++rows & 63) == 0) {
+                    checkpoint();
+                    heartbeat();
+                }
                 Child ch = new Child();
                 ch.docId = c.getString(0);
                 ch.name = c.isNull(1) ? "" : c.getString(1);
@@ -574,16 +829,538 @@ public class SyncManager {
                 ch.uri = DocumentsContract.buildDocumentUriUsingTree(tree, ch.docId);
                 out.add(ch);
             }
+            checkpoint();
+            heartbeat();
         } finally { c.close(); }
         return out;
     }
 
     private InputStream openIn(Uri uri) throws Exception {
-        if ("file".equals(uri.getScheme()))
-            return new FileInputStream(new File(uri.getPath()));
-        InputStream is = ctx.getContentResolver().openInputStream(uri);
-        if (is == null) throw new IOException("無法開啟檔案");
-        return is;
+        checkpoint();
+        InputStream raw;
+        if ("file".equals(uri.getScheme())) {
+            raw = new FileInputStream(new File(uri.getPath()));
+        } else {
+            raw = ctx.getContentResolver().openInputStream(uri);
+            if (raw == null) throw new IOException("無法開啟檔案");
+        }
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        InputStream wrapped = c == null ? raw
+                : c.register(new RegisteredInputStream(raw, c));
+        try {
+            checkpoint();
+        } catch (Exception e) {
+            try { wrapped.close(); } catch (Exception ignored) {}
+            throw e;
+        }
+        heartbeat();
+        return wrapped;
+    }
+
+    private OutputStream openOut(Uri uri, String mode) throws Exception {
+        return openOut(uri, mode, null);
+    }
+
+    private OutputStream openOut(Uri uri, String mode,
+                                 String stepLabel) throws Exception {
+        checkpoint();
+        if (stepLabel != null) beginStep(stepLabel);
+        OutputStream raw = ctx.getContentResolver()
+                .openOutputStream(uri, mode);
+        if (raw == null) throw new IOException("無法寫入檔案");
+        SyncOperation.Control c = CURRENT_OPERATION.get();
+        OutputStream wrapped = c == null ? raw
+                : c.register(new RegisteredOutputStream(raw, c));
+        try {
+            checkpoint();
+        } catch (Exception e) {
+            try { wrapped.close(); } catch (Exception ignored) {}
+            throw e;
+        }
+        heartbeat();
+        return wrapped;
+    }
+
+    /** DocumentsContract.createDocument with step naming and
+     *  checkpoints. The call itself has no cancellation API; if
+     *  it blocks past the inactivity limit the caller abandons
+     *  the wait and this checkpoint stops the worker when the
+     *  provider finally answers. */
+    private Uri createDocumentCancellable(Uri parent, String mime,
+                                          String name,
+                                          String stepLabel)
+            throws Exception {
+        checkpoint();
+        beginStep(stepLabel);
+        Uri created = DocumentsContract.createDocument(
+                ctx.getContentResolver(), parent, mime, name);
+        heartbeat();
+        checkpoint();
+        return created;
+    }
+
+    private boolean deleteDocumentCancellable(Uri uri,
+                                              String stepLabel)
+            throws Exception {
+        checkpoint();
+        beginStep(stepLabel);
+        boolean deleted = DocumentsContract.deleteDocument(
+                ctx.getContentResolver(), uri);
+        heartbeat();
+        checkpoint();
+        return deleted;
+    }
+
+    private Uri renameDocumentCancellable(Uri uri, String name,
+                                          String stepLabel)
+            throws Exception {
+        checkpoint();
+        beginStep(stepLabel);
+        Uri renamed = DocumentsContract.renameDocument(
+                ctx.getContentResolver(), uri, name);
+        heartbeat();
+        checkpoint();
+        return renamed;
+    }
+
+    private Uri moveDocumentCancellable(Uri uri, Uri sourceParent,
+                                        Uri targetParent,
+                                        String stepLabel)
+            throws Exception {
+        checkpoint();
+        beginStep(stepLabel);
+        Uri moved = DocumentsContract.moveDocument(
+                ctx.getContentResolver(), uri, sourceParent,
+                targetParent);
+        heartbeat();
+        checkpoint();
+        return moved;
+    }
+
+    // ---------- partial-transfer cleanup ----------
+    //
+    // Uploads/downloads/progress writes go to a temporary name
+    // first (…habao-uploading-… / …habao-downloading-… /
+    // …habao-writing-…) and are renamed to the real name only
+    // after the bytes are complete and verified. A cancel/timeout
+    // therefore never leaves a truncated file under the real
+    // book/progress name for another device to trip over. The
+    // temp document URI is persisted before transferring, so the
+    // next sync can delete the leftover even after process death.
+    // Cleanup only deletes documents whose CURRENT display name
+    // still carries a temp marker: if a rename actually completed
+    // after the caller gave up waiting, the document is the real
+    // file now and must be kept.
+
+    private static final String TEMP_MARKER_UPLOADING =
+            ".habao-uploading-";
+    private static final String TEMP_MARKER_DOWNLOADING =
+            ".habao-downloading-";
+    private static final String TEMP_MARKER_WRITING =
+            ".habao-writing-";
+
+    private static boolean isTempTransferName(String name) {
+        return name != null
+                && (name.contains(TEMP_MARKER_UPLOADING)
+                || name.contains(TEMP_MARKER_DOWNLOADING)
+                || name.contains(TEMP_MARKER_WRITING));
+    }
+
+    private static String tempTransferName(String finalName,
+                                           String marker) {
+        return finalName + marker
+                + Long.toString(System.nanoTime(), 36);
+    }
+
+    private void registerPendingCleanup(Uri uri) {
+        if (uri == null) return;
+        synchronized (PENDING_CLEANUP_LOCK) {
+            Set<String> pending = loadPendingCleanup();
+            if (pending.add(uri.toString()))
+                savePendingCleanup(pending);
+        }
+    }
+
+    private void clearPendingCleanup(Uri uri) {
+        if (uri == null) return;
+        synchronized (PENDING_CLEANUP_LOCK) {
+            Set<String> pending = loadPendingCleanup();
+            if (pending.remove(uri.toString()))
+                savePendingCleanup(pending);
+        }
+    }
+
+    private Set<String> loadPendingCleanup() {
+        Set<String> out = new LinkedHashSet<>();
+        String raw = safePrefString("pendingSyncCleanupUris");
+        if (!raw.isEmpty())
+            for (String line : raw.split("\n"))
+                if (!line.trim().isEmpty()) out.add(line.trim());
+        return out;
+    }
+
+    private void savePendingCleanup(Set<String> pending) {
+        // Commit: the whole point is surviving process death
+        // mid-transfer.
+        prefs.edit().putString("pendingSyncCleanupUris",
+                String.join("\n", pending)).commit();
+    }
+
+    /**
+     * Delete leftover temp transfer files from an interrupted
+     * sync. Runs at the start of a full sync / single download,
+     * under the current operation's timeout/cancel control.
+     * Failures keep the marker for the next attempt and are
+     * noted, never silently treated as cleaned.
+     */
+    private void cleanupPendingTransfers(Result result)
+            throws Exception {
+        Set<String> pending;
+        synchronized (PENDING_CLEANUP_LOCK) {
+            pending = loadPendingCleanup();
+        }
+        if (pending.isEmpty()) return;
+        for (String uriString : new ArrayList<>(pending)) {
+            checkpoint();
+            Uri uri = Uri.parse(uriString);
+            try {
+                String name = "file".equals(uri.getScheme())
+                        ? new File(uri.getPath()).getName()
+                        : queryDisplayName(uri,
+                                "清理上次未完成的傳輸暫存檔…");
+                if (name == null) {
+                    // Cannot prove what this document is now;
+                    // keep the marker rather than deleting blind.
+                    continue;
+                }
+                if (!isTempTransferName(name)) {
+                    // Rename completed after all: this is the real
+                    // file now, keep it.
+                    clearPendingCleanup(uri);
+                    continue;
+                }
+                if ("file".equals(uri.getScheme())) {
+                    new File(uri.getPath()).delete();
+                } else {
+                    deleteDocumentCancellable(uri,
+                            "清理上次未完成的傳輸暫存檔…");
+                }
+                clearPendingCleanup(uri);
+            } catch (SyncOperation.CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                if (operationCancelled()) throw e;
+                if (result != null)
+                    result.note = appendNote(result.note,
+                            "上次未完成的傳輸暫存檔清理失敗，"
+                            + "下次同步再試：" + e.getMessage());
+            }
+        }
+    }
+
+    /** Checkpoint for contexts that cannot throw the checked
+     *  CancelledException; the operation wrapper unwraps it. */
+    private static void checkpointUnchecked() {
+        try {
+            checkpoint();
+        } catch (SyncOperation.CancelledException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // ---------- bounded sync operation execution ----------
+    //
+    // Every cloud operation (full sync, single-book download,
+    // close-time progress write) runs on a worker thread under a
+    // SyncOperation.Control. The calling thread waits only while
+    // the operation keeps making progress: 60 seconds with no
+    // activity (no step change, no transfer chunk, no scan file)
+    // or a user cancel requests cancellation, closes what can be
+    // closed, and after a 5-second grace the caller returns a
+    // timeout/cancel result naming the stuck step even if the
+    // provider call itself never answers. The abandoned worker
+    // stops at its next checkpoint and cannot overwrite the
+    // reported status; the next sync reconciles whatever the
+    // provider eventually completed, and temp-file naming +
+    // pending cleanup keep partial transfers from being mistaken
+    // for complete books/progress.
+
+    private interface OperationBody {
+        void run() throws Exception;
+    }
+
+    private Result fillCancelledResult(Result result,
+                                       SyncOperation.Control control,
+                                       boolean abandoned) {
+        result.ok = false;
+        result.timedOut = control.isTimedOut();
+        result.cancelled = !result.timedOut;
+        result.abandoned = abandoned;
+        result.stuckStep = control.step();
+        result.status = SyncOperation.cancelledStatus(
+                control, abandoned);
+        setStatus(result.status);
+        return result;
+    }
+
+    private Result fillBusyResult(Result result,
+                                  SyncOperation.Info active,
+                                  boolean reportStatus) {
+        result.ok = false;
+        result.busy = true;
+        result.stuckStep = active == null ? "" : active.step;
+        long now = System.currentTimeMillis();
+        result.timedOut = active != null
+                && active.silentSeconds(now) * 1000L
+                        >= SyncOperation.STEP_TIMEOUT_MS;
+        result.status = SyncOperation.busyStatus(active, now);
+        if (reportStatus) setStatus(result.status);
+        return result;
+    }
+
+    private Result executeSyncOperation(SyncHandle handle,
+                                        ProgressListener progress,
+                                        boolean waitForActive,
+                                        boolean reportBusyStatus,
+                                        Result result,
+                                        OperationBody body) {
+        SyncOperation.Control control = handle.control;
+        control.beginStep("準備同步…");
+        // Caller acquires the permit, then transfers ownership
+        // to the worker below. The permit (unlike a ReentrantLock)
+        // may be released by the worker thread.
+        SyncOperation.OperationGate.Permit permit =
+                SYNC_OPERATION_GATE.tryAcquire();
+        if (permit == null && !waitForActive) {
+            SyncOperation.Control active = ACTIVE_SYNC.get();
+            return fillBusyResult(result,
+                    active == null ? null : active.info(),
+                    reportBusyStatus);
+        }
+        long lastActiveActivitySeen = -1L;
+        boolean previousTimedOut = false;
+        while (permit == null) {
+            if (control.isCancelRequested())
+                return fillCancelledResult(result, control, false);
+            SyncOperation.Control active = ACTIVE_SYNC.get();
+            if (active != null && active != control) {
+                SyncOperation.Info info = active.info();
+                control.setStep("等待上一個同步結束（目前："
+                        + info.step + "）");
+                if (info.lastActivityAt != lastActiveActivitySeen) {
+                    lastActiveActivitySeen = info.lastActivityAt;
+                    control.heartbeat();
+                }
+                long now = System.currentTimeMillis();
+                if (!info.cancelRequested
+                        && now - info.lastActivityAt
+                                >= SyncOperation.STEP_TIMEOUT_MS) {
+                    // Previous operation is wedged: cancel it so
+                    // this retry can proceed once it unwinds.
+                    active.cancel(true);
+                    previousTimedOut = true;
+                }
+                if (previousTimedOut
+                        && now - info.lastActivityAt
+                                >= SyncOperation.STEP_TIMEOUT_MS
+                                        + SyncOperation.CANCEL_GRACE_MS) {
+                    return fillBusyResult(result, info,
+                            reportBusyStatus);
+                }
+            } else {
+                control.setStep("等待上一個同步結束…");
+            }
+            try {
+                permit = SYNC_OPERATION_GATE.tryAcquire(
+                        250L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                control.cancel(false);
+                return fillCancelledResult(result, control, false);
+            }
+        }
+        if (previousTimedOut)
+            result.note = appendNote(result.note,
+                    "上一個同步逾時已停止，本次重新同步");
+        ACTIVE_SYNC.set(control);
+        control.startWatchdog();
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Throwable> bodyError = new AtomicReference<>();
+        // Ownership transfers to the worker; it releases this
+        // permit in its finally block (exactly once).
+        final SyncOperation.OperationGate.Permit workerPermit = permit;
+        Thread worker = new Thread(() -> {
+            CURRENT_OPERATION.set(control);
+            CURRENT_PROGRESS.set(progress);
+            try {
+                body.run();
+            } catch (Throwable t) {
+                bodyError.set(t);
+            } finally {
+                // Cleanup must complete even if one step throws:
+                // a leaked permit or a latch never counted down
+                // would wedge every later sync.
+                try {
+                    CURRENT_PROGRESS.remove();
+                    CURRENT_OPERATION.remove();
+                } finally {
+                    try {
+                        workerPermit.close();
+                    } finally {
+                        try {
+                            ACTIVE_SYNC.compareAndSet(control, null);
+                            control.markFinished();
+                        } finally {
+                            done.countDown();
+                        }
+                    }
+                }
+            }
+        }, "habao-sync-worker");
+        worker.setDaemon(true);
+        control.attachWorker(worker);
+        try {
+            worker.start();
+        } catch (Throwable t) {
+            // Worker never ran, so ownership never transferred:
+            // the caller releases the permit itself.
+            ACTIVE_SYNC.compareAndSet(control, null);
+            control.markFinished();
+            permit.close();
+            if (t instanceof Error) throw (Error) t;
+            result.ok = false;
+            result.status = "同步失敗：無法啟動同步工作"
+                    + "（本機進度已保存，請再按「立即同步」重試）";
+            setStatus(result.status);
+            return result;
+        }
+
+        boolean interrupted = false;
+        while (true) {
+            boolean finished;
+            try {
+                finished = done.await(250L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+                control.cancel(false);
+                finished = done.getCount() == 0;
+            }
+            if (finished) break;
+            long now = System.currentTimeMillis();
+            if (control.timeoutDue(now)) control.cancel(true);
+            if (control.abandonDue(now)) {
+                control.markAbandoned();
+                Result abandoned = fillCancelledResult(
+                        result, control, true);
+                if (interrupted)
+                    Thread.currentThread().interrupt();
+                return abandoned;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        Result out = result;
+        Throwable error = bodyError.get();
+        if (error instanceof Error) throw (Error) error;
+        if (control.isCancelRequested())
+            return fillCancelledResult(out, control, false);
+        if (error != null && (out.status == null
+                || out.status.isEmpty())) {
+            out.ok = false;
+            out.status = "同步失敗：" + error.getMessage()
+                    + "（本機進度已保存，請再按「立即同步」重試）";
+            setStatus(out.status);
+        }
+        return out;
+    }
+
+    /** Implicit operation control for standalone scan / relocate /
+     *  duplicate work running on its caller's thread. Returns
+     *  null when already inside a sync operation (that control
+     *  governs). Caller must endImplicitOperation in finally. */
+    private SyncOperation.Control beginImplicitOperation(String kind) {
+        if (CURRENT_OPERATION.get() != null) return null;
+        SyncOperation.Control control =
+                new SyncOperation.Control(kind);
+        CURRENT_OPERATION.set(control);
+        control.startWatchdog();
+        return control;
+    }
+
+    private void endImplicitOperation(
+            SyncOperation.Control control) {
+        if (control == null) return;
+        control.markFinished();
+        if (CURRENT_OPERATION.get() == control)
+            CURRENT_OPERATION.remove();
+    }
+
+    /**
+     * Acquire the scan lock, waiting with step reporting instead
+     * of blocking invisibly on a monitor. Returns true when this
+     * call acquired it (caller must releaseScanLock), false when
+     * the current thread already held it (nested scan).
+     */
+    private boolean acquireScanLock()
+            throws SyncOperation.CancelledException {
+        if (SCAN_LOCK.isHeldByCurrentThread()) return false;
+        SyncOperation.Control control = CURRENT_OPERATION.get();
+        long lastActiveActivitySeen = -1L;
+        boolean previousTimedOut = false;
+        while (true) {
+            checkpoint();
+            try {
+                if (SCAN_LOCK.tryLock(250L, TimeUnit.MILLISECONDS)) {
+                    if (control != null) ACTIVE_SCAN.set(control);
+                    if (control != null) control.heartbeat();
+                    return true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                if (control != null) control.cancel(false);
+                checkpoint();
+                throw new SyncOperation.CancelledException(
+                        false, control == null
+                                ? "等待本地掃描結束" : control.step());
+            }
+            SyncOperation.Control active = ACTIVE_SCAN.get();
+            if (active != null && active != control) {
+                SyncOperation.Info info = active.info();
+                if (control != null) {
+                    control.setStep("等待本地掃描結束（目前："
+                            + info.step + "）");
+                    if (info.lastActivityAt
+                            != lastActiveActivitySeen) {
+                        lastActiveActivitySeen = info.lastActivityAt;
+                        control.heartbeat();
+                    }
+                }
+                long now = System.currentTimeMillis();
+                if (!info.cancelRequested
+                        && now - info.lastActivityAt
+                                >= SyncOperation.STEP_TIMEOUT_MS) {
+                    active.cancel(true);
+                    previousTimedOut = true;
+                }
+                if (previousTimedOut
+                        && now - info.lastActivityAt
+                                >= SyncOperation.STEP_TIMEOUT_MS
+                                        + SyncOperation.CANCEL_GRACE_MS) {
+                    if (control != null) control.cancel(true);
+                    throw new SyncOperation.CancelledException(true,
+                            "等待本地掃描結束（目前：" + info.step + "）");
+                }
+            } else if (control != null) {
+                control.setStep("等待本地掃描結束…");
+            }
+        }
+    }
+
+    private void releaseScanLock(boolean acquired) {
+        if (!acquired) return;
+        SyncOperation.Control control = CURRENT_OPERATION.get();
+        SCAN_LOCK.unlock();
+        if (control != null)
+            ACTIVE_SCAN.compareAndSet(control, null);
     }
 
     /**
@@ -623,7 +1400,36 @@ public class SyncManager {
      * Returns true when found and the record was updated.
      * Blocking; background thread only.
      */
-    public synchronized boolean relocateStaleBook(
+    public boolean relocateStaleBook(BookStore.Book book) {
+        SyncOperation.Control implicit =
+                beginImplicitOperation("找回書籍位置");
+        boolean acquired = false;
+        try {
+            acquired = acquireScanLock();
+            return relocateStaleBookLocked(book);
+        } catch (SyncOperation.CancelledException e) {
+            lastScanFailure = SyncOperation.cancelledStatus(
+                    CURRENT_OPERATION.get() != null
+                            ? CURRENT_OPERATION.get() : implicit,
+                    false);
+            return false;
+        } catch (IllegalStateException e) {
+            if (e.getCause() instanceof
+                    SyncOperation.CancelledException) {
+                SyncOperation.Control c = CURRENT_OPERATION.get();
+                if (c != null)
+                    lastScanFailure = SyncOperation
+                            .cancelledStatus(c, false);
+                return false;
+            }
+            throw e;
+        } finally {
+            releaseScanLock(acquired);
+            endImplicitOperation(implicit);
+        }
+    }
+
+    private boolean relocateStaleBookLocked(
             BookStore.Book book) {
         if (book == null) return false;
         List<Uri> paths = getOriginalPaths();
@@ -643,6 +1449,8 @@ public class SyncManager {
                     collectTree(path,
                             DocumentsContract.getTreeDocumentId(path),
                             describeOriginalPath(path),
+                            BookFormats.hasComicFolder(
+                                    DocumentsContract.getTreeDocumentId(path)),
                             ch -> addRelocationCandidate(book, ch,
                                     scanCache, cacheChanged,
                                     candidates),
@@ -653,7 +1461,11 @@ public class SyncManager {
                         addRelocationCandidate(book, one, scanCache,
                                 cacheChanged, candidates);
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                if (operationCancelled()) throw new IllegalStateException(
+                        new SyncOperation.CancelledException(
+                                CURRENT_OPERATION.get().isTimedOut(),
+                                CURRENT_OPERATION.get().step()));
                 // One inaccessible path must not block the rest.
             }
         }
@@ -674,6 +1486,7 @@ public class SyncManager {
         if (!found.format.isEmpty()) book.format = found.format;
         if (found.size > 0) book.size = found.size;
         book.sourceFolder = found.parentFolder;
+        book.comicFolder = found.comicFolder;
         if (!found.hash.isEmpty()) {
             SyncCore.Record r = book.toRecord();
             SyncCore.applyHash(r, found.hash);
@@ -681,6 +1494,7 @@ public class SyncManager {
             book.applyRecord(r);
             book.uri = keepUri;
             book.sourceFolder = found.parentFolder;
+            book.comicFolder = found.comicFolder;
         }
         List<BookStore.Book> list = store.load();
         List<BookStore.Book> kept = new ArrayList<>();
@@ -734,6 +1548,7 @@ public class SyncManager {
         String format = BookFormats.fromName(ch.name);
         if (format.isEmpty()) format = BookFormats.fromMime(ch.mime);
         if (format.isEmpty() || "doc".equals(format)) return;
+        if (BookFormats.isSystemLogFile(ch.name)) return;
         if (SyncCore.isDirectoryMime(ch.mime)) return;
         if (ch.uri.toString().equals(book.uri)) return;
         boolean sameName = format.equals(book.format)
@@ -749,6 +1564,7 @@ public class SyncManager {
         c.size = ch.size;
         c.parentFolder = ch.inSubfolder
                 ? ComicSeries.usableFolderName(ch.parentName) : "";
+        c.comicFolder = ch.comicFolder;
         // Hash only plausible candidates; reuse the scan cache
         // when size+mtime still match.
         String docKey = ch.uri.getAuthority() + "|" + ch.docId;
@@ -762,11 +1578,15 @@ public class SyncManager {
         } catch (Exception ignored) {}
         if (c.hash.isEmpty()) {
             try (InputStream is = openIn(ch.uri)) {
-                c.hash = SyncCore.sha256Hex(is);
+                c.hash = hashStream(is);
                 scanCache.put(docKey, c.hash + "|" + ch.size
                         + "|" + ch.modified);
                 cacheChanged[0] = true;
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                if (operationCancelled()) throw new IllegalStateException(
+                        new SyncOperation.CancelledException(
+                                CURRENT_OPERATION.get().isTimedOut(),
+                                CURRENT_OPERATION.get().step()));
                 return; // unreadable candidate: not a relocation
             }
         }
@@ -777,14 +1597,43 @@ public class SyncManager {
         try (InputStream is = openIn(uri)) {
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
-            int n;
-            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            while (true) {
+                checkpoint();
+                int n = is.read(buf);
+                if (n < 0) break;
+                if (n == 0) continue;
+                bos.write(buf, 0, n);
+                heartbeat();
+            }
+            checkpoint();
             return new String(bos.toByteArray(), StandardCharsets.UTF_8);
         }
     }
 
+    /** SHA-256 with per-chunk heartbeat/checkpoint, replacing
+     *  SyncCore.sha256Hex(InputStream) inside sync/scan so hashing
+     *  a large comic counts as progress (no false timeout) and
+     *  still stops promptly on cancel. */
+    private String hashStream(InputStream is) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[64 * 1024];
+        while (true) {
+            checkpoint();
+            int n = is.read(buf);
+            if (n < 0) break;
+            if (n == 0) continue;
+            md.update(buf, 0, n);
+            heartbeat();
+        }
+        checkpoint();
+        return hexOf(md.digest());
+    }
+
     /** Copy with throttled progress callbacks; returns bytes copied.
-     *  If digest != null it is updated with the copied bytes. */
+     *  If digest != null it is updated with the copied bytes.
+     *  Every chunk heartbeats the operation control, so a slow
+     *  but moving transfer never trips the inactivity timeout,
+     *  while a wedged read/write does. */
     private long copyStream(InputStream in, OutputStream out, long totalBytes,
                             MessageDigest digest, ProgressListener progress,
                             int percentFrom, int percentTo, String label)
@@ -792,9 +1641,15 @@ public class SyncManager {
         byte[] buf = new byte[64 * 1024];
         long done = 0;
         long lastReport = 0;
-        int n;
-        while ((n = in.read(buf)) > 0) {
+        while (true) {
+            checkpoint();
+            int n = in.read(buf);
+            if (n < 0) break;
+            if (n == 0) continue;
+            heartbeat();
+            checkpoint();
             out.write(buf, 0, n);
+            heartbeat();
             if (digest != null) digest.update(buf, 0, n);
             done += n;
             long now = System.currentTimeMillis();
@@ -808,7 +1663,10 @@ public class SyncManager {
                         + (totalBytes > 0 ? " / " + mb(totalBytes) : "") + "）");
             }
         }
+        checkpoint();
         out.flush();
+        heartbeat();
+        checkpoint();
         return done;
     }
 
@@ -836,11 +1694,11 @@ public class SyncManager {
 
     // ---------- original library scan (read-only, multi-path) ----------
 
-    public synchronized int scanOriginalDir() {
+    public int scanOriginalDir() {
         return scanOriginalDir(Collections.emptySet(), null);
     }
 
-    public synchronized int scanOriginalDir(Set<String> reviveSourceUris) {
+    public int scanOriginalDir(Set<String> reviveSourceUris) {
         return scanOriginalDir(reviveSourceUris, null);
     }
 
@@ -866,7 +1724,44 @@ public class SyncManager {
      * Returns books added/relinked; -1 if paths exist but none of
      * them could be accessed. Blocking; background thread only.
      */
-    public synchronized int scanOriginalDir(Set<String> reviveSourceUris,
+    public int scanOriginalDir(Set<String> reviveSourceUris,
+            ScanProgressListener progress) {
+        SyncOperation.Control implicit =
+                beginImplicitOperation("本地掃描");
+        boolean acquired = false;
+        try {
+            acquired = acquireScanLock();
+            int changed = scanOriginalDirLocked(
+                    reviveSourceUris, progress);
+            if (implicit != null && changed >= 0)
+                lastScanFailure = "";
+            return changed;
+        } catch (SyncOperation.CancelledException e) {
+            SyncOperation.Control c = CURRENT_OPERATION.get();
+            if (c != null)
+                lastScanFailure = SyncOperation
+                        .cancelledStatus(c, false);
+            if (implicit == null)
+                throw new IllegalStateException(e);
+            return -1;
+        } catch (IllegalStateException e) {
+            if (e.getCause() instanceof
+                    SyncOperation.CancelledException) {
+                SyncOperation.Control c = CURRENT_OPERATION.get();
+                if (c != null)
+                    lastScanFailure = SyncOperation
+                            .cancelledStatus(c, false);
+                if (implicit == null) throw e;
+                return -1;
+            }
+            throw e;
+        } finally {
+            releaseScanLock(acquired);
+            endImplicitOperation(implicit);
+        }
+    }
+
+    private int scanOriginalDirLocked(Set<String> reviveSourceUris,
             ScanProgressListener progress) {
         List<Uri> paths = getOriginalPaths();
         if (paths.isEmpty()) return 0;
@@ -882,6 +1777,8 @@ public class SyncManager {
                         collectTree(path,
                                 DocumentsContract.getTreeDocumentId(path),
                                 describeOriginalPath(path),
+                                BookFormats.hasComicFolder(
+                                        DocumentsContract.getTreeDocumentId(path)),
                                 ch -> session.accept(ch, sourcePath),
                                 new HashSet<>(), 0, new int[1]);
                     } else {
@@ -890,6 +1787,7 @@ public class SyncManager {
                     }
                     accessible++;
                 } catch (Exception e) {
+                    if (operationCancelled()) throw e;
                     // One inaccessible path must not block the rest.
                 }
             }
@@ -898,6 +1796,11 @@ public class SyncManager {
             return session.changed;
         } catch (Exception e) {
             try { session.finish(); } catch (Exception ignored) {}
+            if (operationCancelled()) {
+                if (e instanceof RuntimeException)
+                    throw (RuntimeException) e;
+                throw new IllegalStateException(e);
+            }
             return -1;
         }
     }
@@ -969,8 +1872,12 @@ public class SyncManager {
             // Old binary DOC is recognised for a clear message when
             // picked directly, but not auto-imported by scanning.
             if (format.isEmpty() || "doc".equals(format)) return;
+            // System error logs (errpro_*.txt, crash-log...) in a
+            // scanned folder are not books: never import them.
+            if (BookFormats.isSystemLogFile(ch.name)) return;
             if (SyncCore.isDirectoryMime(ch.mime)) return;
             found++;
+            beginStep("掃描原始書庫：《" + ch.name + "》");
             // Report BEFORE hashing: the first large comic must not
             // look like nothing is happening.
             report(false, false);
@@ -987,8 +1894,10 @@ public class SyncManager {
             } catch (Exception ignored) {}
             if (hash == null) {
                 try (InputStream is = openIn(ch.uri)) {
-                    hash = SyncCore.sha256Hex(is);
+                    hash = hashStream(is);
                 } catch (Exception e) {
+                    if (operationCancelled())
+                        throw new IllegalStateException(e);
                     // Unreadable file: skip it, don't fail the scan,
                     // and don't mark it seen — another copy of the
                     // same book may still be readable.
@@ -1017,6 +1926,14 @@ public class SyncManager {
                 if (kept != null && !parentFolder.isEmpty()
                         && !parentFolder.equals(kept.sourceFolder)) {
                     kept.sourceFolder = parentFolder;
+                    folderFixedHashes.add(hash);
+                    markChanged();
+                }
+                // Duplicate copy under a comic folder also
+                // fixes the classification.
+                if (kept != null && ch.comicFolder
+                        && !kept.comicFolder) {
+                    kept.comicFolder = true;
                     folderFixedHashes.add(hash);
                     markChanged();
                 }
@@ -1096,6 +2013,7 @@ public class SyncManager {
                 b.size = ch.size;
                 b.uri = ch.uri.toString();
                 b.sourceFolder = parentFolder;
+                b.comicFolder = ch.comicFolder;
                 // mtime (not now) so empty progress never outranks
                 // real cloud progress during merge.
                 b.updatedAt = ch.modified;
@@ -1144,6 +2062,16 @@ public class SyncManager {
                 // root sighting either way round.
                 if (!parentFolder.equals(existing.sourceFolder)) {
                     existing.sourceFolder = parentFolder;
+                    folderFixedHashes.add(hash);
+                    relinked = true;
+                }
+                // Rescan is ground truth for the path hint:
+                // already-imported books under comic/漫畫 move
+                // to the comic shelf (and back out if the file
+                // left the comic folder). Manual shelf wins
+                // at display/sync time regardless.
+                if (existing.comicFolder != ch.comicFolder) {
+                    existing.comicFolder = ch.comicFolder;
                     folderFixedHashes.add(hash);
                     relinked = true;
                 }
@@ -1240,8 +2168,10 @@ public class SyncManager {
                     cur.legacyId = scanned.legacyId;
                 if (cur.sourceFolder.isEmpty()
                         || repairedHashes.contains(scanned.hash)
-                        || folderFixedHashes.contains(scanned.hash))
+                        || folderFixedHashes.contains(scanned.hash)) {
                     cur.sourceFolder = scanned.sourceFolder;
+                    cur.comicFolder = scanned.comicFolder;
+                }
                 if (cur.addedAt == 0
                         || (scanned.addedAt > 0
                         && scanned.addedAt < cur.addedAt))
@@ -1280,22 +2210,35 @@ public class SyncManager {
      *  upserting (and the shelf) progress incrementally.
      *  Visited-set + depth cap guard against provider cycles. */
     private void collectTree(Uri tree, String parentDocId,
-            String parentName, ChildSink sink,
+            String parentName, boolean ancestorComicFolder,
+            ChildSink sink,
             Set<String> visitedDirs, int depth,
             int[] fileCount) throws Exception {
         if (depth > 12 || fileCount[0] > 20000) return;
         if (!visitedDirs.add(parentDocId)) return;
-        for (Child ch : listChildren(tree, parentDocId)) {
+        for (Child ch : listChildren(tree, parentDocId,
+                "掃描原始書庫資料夾「"
+                        + (parentName == null || parentName.isEmpty()
+                                ? "原始書庫" : parentName) + "」…")) {
+            checkpoint();
+            heartbeat();
             if (SyncCore.isDirectoryMime(ch.mime)) {
                 try {
-                    collectTree(tree, ch.docId, ch.name, sink,
+                    collectTree(tree, ch.docId, ch.name,
+                            ancestorComicFolder
+                                    || BookFormats
+                                            .isComicFolderName(ch.name),
+                            sink,
                             visitedDirs, depth + 1, fileCount);
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
                     // Unreadable subfolder: skip it, keep the rest.
                 }
             } else {
                 ch.parentName = parentName == null ? "" : parentName;
                 ch.inSubfolder = depth > 0;
+                ch.comicFolder = ancestorComicFolder
+                        || BookFormats.isComicFolderName(parentName);
                 fileCount[0]++;
                 if (sink != null) sink.accept(ch);
             }
@@ -1322,15 +2265,19 @@ public class SyncManager {
         Child ch = new Child();
         ch.docId = docIdOf(uri);
         ch.uri = uri;
+        beginStep("讀取本地書籍檔案資訊…");
         ch.name = describeOriginalPath(uri);
+        checkpoint();
         ch.mime = ctx.getContentResolver().getType(uri);
+        checkpoint();
+        heartbeat();
         if (ch.mime == null) ch.mime = "";
-        try (Cursor c = ctx.getContentResolver().query(uri, new String[]{
+        try (Cursor c = queryCancellable(uri, new String[]{
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
                 DocumentsContract.Document.COLUMN_SIZE,
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED},
-                null, null, null)) {
+                "讀取本地書籍檔案資訊…")) {
             if (c != null && c.moveToFirst()) {
                 if (!c.isNull(0) && !c.getString(0).isEmpty())
                     ch.name = c.getString(0);
@@ -1347,11 +2294,16 @@ public class SyncManager {
         // (not an added root), so it counts as a subfolder.
         ch.parentName = parentFolderOfDocId(ch.docId);
         ch.inSubfolder = true;
+        ch.comicFolder = BookFormats.comicFolderOfFilePath(ch.docId);
         // Verify readability now so a dead grant counts this path
         // inaccessible instead of silently adding nothing.
+        beginStep("確認本地書籍可讀：《" + ch.name + "》");
         try (InputStream is = openIn(uri)) {
+            checkpoint();
             if (is.read() < 0 && ch.size > 0)
                 throw new IOException("檔案讀不到");
+            checkpoint();
+            heartbeat();
         }
         return ch;
     }
@@ -1380,6 +2332,7 @@ public class SyncManager {
         for (BookStore.Book b : store.load()) {
             SyncCore.Record r = b.toRecord();
             records.add(r);
+            if (SyncCore.isSystemLogRecord(r)) continue;
             if (!excludeComics || !SyncCore.isComicShelf(r))
                 ws.books.add(b);
         }
@@ -1393,7 +2346,9 @@ public class SyncManager {
         // Reading stats ride along. Comic stats sync even
         // under 漫畫完全不同步 (Kang): only the seconds
         // travel, comic files/progress/bookmarks stay local.
-        ws.stats.addAll(store.loadStats());
+        for (ReadingStats.Entry e : store.loadStats())
+            if (!BookFormats.isSystemLogFile(e.title))
+                ws.stats.add(e);
         List<SyncCore.Record> writeRecords = new ArrayList<>();
         for (BookStore.Book b : ws.books) writeRecords.add(b.toRecord());
         ws.fingerprint = SyncCore.progressStateFingerprint(
@@ -1526,12 +2481,143 @@ public class SyncManager {
     }
 
     private void writeBytes(Uri uri, byte[] bytes) throws Exception {
-        try (OutputStream os = ctx.getContentResolver()
-                .openOutputStream(uri, "wt")) {
+        writeBytes(uri, bytes, "寫入同步檔案…");
+    }
+
+    private void writeBytes(Uri uri, byte[] bytes, String stepLabel)
+            throws Exception {
+        try (OutputStream os = openOut(uri, "wt", stepLabel)) {
             if (os == null) throw new IOException("無法寫入同步檔案");
+            checkpoint();
             os.write(bytes);
+            heartbeat();
+            checkpoint();
             os.flush();
+            heartbeat();
+            checkpoint();
         }
+    }
+
+    private void sleepCancellable(long ms, String stepLabel)
+            throws Exception {
+        beginStep(stepLabel);
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            checkpoint();
+            Thread.currentThread().interrupt();
+        }
+        checkpoint();
+        heartbeat();
+    }
+
+    /**
+     * Write this device's progress JSON via a temp file +
+     * rename, so a cancel/timeout mid-write cannot leave a
+     * half-written own progress file as the only copy. The
+     * temp name carries .habao-writing- and is registered for
+     * next-sync cleanup before any bytes move; cleanup only
+     * deletes it while its display name still carries the
+     * marker, so a completed rename is never deleted. If the
+     * provider cannot create/rename the temp file, falls back
+     * to the previous direct write (and notes it). Old own-name
+     * duplicates are deleted after a successful rename; on the
+     * direct fallback every known own duplicate is rewritten,
+     * matching the pre-temp behaviour.
+     */
+    private Uri writeProgressAtomically(Uri tree, String rootDocId,
+            String ownName, byte[] bytes, List<Child> knownFiles,
+            Result result, String labelPrefix) throws Exception {
+        List<Child> ownFiles = new ArrayList<>();
+        if (knownFiles != null) {
+            for (Child ch : knownFiles)
+                if (ownName.equals(ch.name)) ownFiles.add(ch);
+        } else {
+            for (Child ch : listChildren(tree, rootDocId,
+                    labelPrefix + "列舉雲端資料夾…"))
+                if (ownName.equals(ch.name)) ownFiles.add(ch);
+        }
+        Uri parent = DocumentsContract.buildDocumentUriUsingTree(
+                tree, rootDocId);
+        Uri tempUri = null;
+        try {
+            String tempName = tempTransferName(ownName, ".habao-writing-");
+            tempUri = createDocumentCancellable(parent,
+                    "application/json", tempName,
+                    labelPrefix + "建立雲端進度暫存檔…");
+            if (tempUri == null)
+                throw new IOException("無法建立雲端進度暫存檔");
+            registerPendingCleanup(tempUri);
+            writeBytes(tempUri, bytes,
+                    labelPrefix + "寫入雲端進度暫存檔…");
+            beginStep(labelPrefix + "驗證雲端進度暫存檔…");
+            String back = readAll(tempUri);
+            if (!back.equals(new String(bytes,
+                    StandardCharsets.UTF_8)))
+                throw new IOException("雲端進度暫存檔驗證不一致");
+            Uri renamed = renameDocumentCancellable(tempUri, ownName,
+                    labelPrefix + "完成雲端進度檔寫入…");
+            if (renamed == null)
+                throw new IOException("雲端不支援改名完成進度檔");
+            clearPendingCleanup(tempUri);
+            tempUri = null;
+            for (Child old : ownFiles) {
+                if (old.uri.equals(renamed)) continue;
+                try {
+                    if (!deleteDocumentCancellable(old.uri,
+                            labelPrefix + "刪除舊的本裝置進度檔副本…"))
+                        result.note = appendNote(result.note,
+                                "舊的本裝置進度檔副本刪除失敗，"
+                                + "下次同步再清理");
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                    result.note = appendNote(result.note,
+                            "舊的本裝置進度檔副本刪除失敗（"
+                            + e.getMessage() + "），下次同步再清理");
+                }
+            }
+            return renamed;
+        } catch (Exception e) {
+            if (operationCancelled()) throw e;
+            result.note = appendNote(result.note,
+                    "雲端進度檔暫存寫入未完成（" + e.getMessage()
+                    + "），改用直接寫入");
+            if (tempUri != null) {
+                try {
+                    if (deleteDocumentCancellable(tempUri,
+                            labelPrefix + "清理雲端進度暫存檔…"))
+                        clearPendingCleanup(tempUri);
+                } catch (Exception cleanup) {
+                    if (operationCancelled()) throw cleanup;
+                    // Pending-cleanup marker stays; next sync retries.
+                }
+            }
+        }
+        // Direct fallback (previous behaviour).
+        if (!ownFiles.isEmpty()) {
+            Uri first = ownFiles.get(0).uri;
+            writeBytes(first, bytes, labelPrefix + "寫入雲端進度檔…");
+            for (int i = 1; i < ownFiles.size(); i++) {
+                try {
+                    writeBytes(ownFiles.get(i).uri, bytes,
+                            labelPrefix + "寫入雲端進度檔副本…");
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                    result.note = appendNote(result.note,
+                            "同名進度檔副本（指紋 "
+                            + fingerprint(ownFiles.get(i).docId)
+                            + "）寫入失敗：" + e.getMessage());
+                }
+            }
+            return first;
+        }
+        Uri created = createDocumentCancellable(parent,
+                "application/json", ownName,
+                labelPrefix + "建立雲端進度檔…");
+        if (created == null)
+            throw new IOException("無法在同步資料夾建立檔案");
+        writeBytes(created, bytes, labelPrefix + "寫入雲端進度檔…");
+        return created;
     }
 
     /**
@@ -1552,22 +2638,27 @@ public class SyncManager {
      * Blocking; call from a background thread.
      */
     public Result syncProgressOnly() {
-        Result result;
-        synchronized (SYNC_LOCK) {
-            result = syncProgressOnlyLocked();
-        }
-        clearPendingIfSettled();
+        return syncProgressOnly(newSyncHandle("關閉進度同步"));
+    }
+
+    public Result syncProgressOnly(SyncHandle handle) {
+        Result result = new Result();
+        executeSyncOperation(handle, null, false, false, result,
+                () -> syncProgressOnlyLocked(result));
+        if (!result.cancelled && !result.timedOut
+                && !result.busy && !result.abandoned)
+            clearPendingIfSettled();
         return result;
     }
 
-    private Result syncProgressOnlyLocked() {
-        Result result = new Result();
+    private void syncProgressOnlyLocked(Result result)
+            throws Exception {
         long startedAt = System.currentTimeMillis();
         Uri tree = getFolderUri();
         if (tree == null) {
             result.status = "尚未選擇同步資料夾";
             result.ok = true;
-            return result;
+            return;
         }
         try {
             ProgressWriteSet ws = localProgressWriteSet();
@@ -1579,59 +2670,36 @@ public class SyncManager {
                 result.status = "關閉同步：進度無變更，未連雲端";
                 result.note = "elapsedMs="
                         + (System.currentTimeMillis() - startedAt);
-                return result;
+                return;
             }
+            beginStep("關閉同步：準備本裝置進度檔…");
             byte[] bytes = buildProgressBytes(
                     ws.books, ws.tombstones, ws.annotations,
                     ws.stats);
             String ownName = ownProgressFileName();
-            Uri writtenUri = null;
-            // Fast path: write straight to the remembered own
-            // progress file — no cloud listing at all.
+            String rootDocId =
+                    DocumentsContract.getTreeDocumentId(tree);
+            // Cached own-file identity avoids a root listing on
+            // the common path; the temp+rename write still
+            // happens in the same folder. Only trust the cache
+            // under the current habao-progress-* name.
+            List<Child> knownFiles = null;
             String cachedDocId = safePrefString("ownProgressDocId");
-            // Only trust the cached document when it was recorded
-            // under the current habao-progress-* name; a pre-rename
-            // cache points at watermelon-progress-* and must not be
-            // written again.
             if (!cachedDocId.isEmpty() && tree.toString().equals(
                     safePrefString("ownProgressFolder"))
                     && SyncCore.progressCacheMatches(
                             safePrefString("ownProgressFileName"),
                             ownName)) {
-                try {
-                    Uri uri = DocumentsContract
-                            .buildDocumentUriUsingTree(tree, cachedDocId);
-                    writeBytes(uri, bytes);
-                    writtenUri = uri;
-                } catch (Exception ignored) {
-                    // Stale cache (file moved/deleted): fall
-                    // through to one root listing below.
-                }
+                Child cached = new Child();
+                cached.docId = cachedDocId;
+                cached.name = ownName;
+                cached.uri = DocumentsContract
+                        .buildDocumentUriUsingTree(tree, cachedDocId);
+                knownFiles = new ArrayList<>();
+                knownFiles.add(cached);
             }
-            if (writtenUri == null) {
-                // One root listing only (never books/, never
-                // other progress files) to find or create our
-                // own progress file.
-                String rootDocId =
-                        DocumentsContract.getTreeDocumentId(tree);
-                Child own = null;
-                for (Child ch : listChildren(tree, rootDocId))
-                    if (ownName.equals(ch.name)) { own = ch; break; }
-                if (own != null) {
-                    writeBytes(own.uri, bytes);
-                    writtenUri = own.uri;
-                } else {
-                    Uri parent = DocumentsContract
-                            .buildDocumentUriUsingTree(tree, rootDocId);
-                    Uri created = DocumentsContract.createDocument(
-                            ctx.getContentResolver(), parent,
-                            "application/json", ownName);
-                    if (created == null)
-                        throw new IOException("無法在同步資料夾建立檔案");
-                    writeBytes(created, bytes);
-                    writtenUri = created;
-                }
-            }
+            Uri writtenUri = writeProgressAtomically(tree, rootDocId,
+                    ownName, bytes, knownFiles, result, "關閉同步：");
             String docId = "";
             try {
                 docId = DocumentsContract.getDocumentId(writtenUri);
@@ -1649,14 +2717,15 @@ public class SyncManager {
             prefs.edit().putLong("lastSyncTime",
                     System.currentTimeMillis()).apply();
             setStatus(result.status);
-            return result;
+            return;
         } catch (Exception e) {
+            if (operationCancelled()) throw e;
             result.status = "關閉增量同步失敗：" + e.getMessage()
                     + "（本機進度已保存，下次開啟完整同步會再寫）";
             result.note = "elapsedMs="
                     + (System.currentTimeMillis() - startedAt);
             setStatus(result.status);
-            return result;
+            return;
         }
     }
 
@@ -1667,35 +2736,46 @@ public class SyncManager {
      *  also clears any pending close-sync marker (next-open
      * retry path). */
     public Result syncNow(ProgressListener progress) {
-        Result result;
-        synchronized (SYNC_LOCK) {
-            result = syncNowLocked(progress);
-        }
-        clearPendingIfSettled();
+        return syncNow(newSyncHandle("同步"), progress);
+    }
+
+    public Result syncNow(SyncHandle handle,
+                          ProgressListener progress) {
+        Result result = new Result();
+        executeSyncOperation(handle, progress, true, true, result,
+                () -> syncNowLocked(progress, result));
+        if (!result.cancelled && !result.timedOut
+                && !result.busy && !result.abandoned)
+            clearPendingIfSettled();
         return result;
     }
 
-    private Result syncNowLocked(ProgressListener progress) {
-        Result result = new Result();
+    private void syncNowLocked(ProgressListener progress,
+                               Result result) throws Exception {
         final boolean excludeComics = isComicNoSync();
         Uri tree = getFolderUri();
         if (tree == null) {
             result.status = "尚未選擇同步資料夾";
             setStatus(result.status);
-            return result;
+            return;
         }
         try {
+            stage(progress, 3, "清理上次未完成的傳輸暫存檔…");
+            cleanupPendingTransfers(result);
             stage(progress, 5, "連接雲端資料夾…");
             String rootDocId = DocumentsContract.getTreeDocumentId(tree);
             final String ownName = ownProgressFileName();
             if (queryDisplayName(DocumentsContract
-                    .buildDocumentUriUsingTree(tree, rootDocId)) == null)
+                    .buildDocumentUriUsingTree(tree, rootDocId),
+                    "連接雲端資料夾…") == null)
                 throw new IOException("無法存取雲端資料夾（請確認雲端 App "
                         + "已登入、資料夾權限仍有效），已中止同步（未寫回雲端）");
             List<Child> rootChildren;
             try {
-                rootChildren = listChildren(tree, rootDocId);
+                rootChildren = listChildren(tree, rootDocId,
+                        "列舉雲端同步資料夾…");
             } catch (Exception e) {
+                if (operationCancelled()) throw e;
                 throw new IOException("列舉雲端資料夾失敗：" + e.getMessage()
                         + "（請確認雲端 App 已登入、資料夾權限仍有效）");
             }
@@ -1709,14 +2789,27 @@ public class SyncManager {
             List<Child> booksDirs = new ArrayList<>();
             for (Child ch : rootChildren) {
                 if (SyncCore.isProgressFileName(ch.name)) progressFiles.add(ch);
-                if (BOOKS_DIR.equals(ch.name)
+                // "books (1)" etc. count too: when two devices
+                // created books/ at the same time the provider
+                // renamed one copy, and its books must still be
+                // read (merged below), not treated as missing.
+                if (SyncCore.isBooksDirName(ch.name)
                         && (SyncCore.isDirectoryMime(ch.mime)
                         || ch.mime == null || ch.mime.isEmpty()))
                     booksDirs.add(ch);
             }
+            // Uploads go to the exact "books" folder when present,
+            // else the lowest-numbered duplicate — never create
+            // another folder while any books folder exists.
+            booksDirs.sort((a, b) -> Integer.compare(
+                    SyncCore.booksDirRank(a.name),
+                    SyncCore.booksDirRank(b.name)));
+            // Duplicates are auto-consolidated after the cloud
+            // listing below (consolidateBooksDirs).
             result.cloudRootEntries = rootChildren.size();
             result.cloudProgressFiles = progressFiles.size();
             String folderName = getFolderDisplayName(tree);
+            checkpoint();
             result.syncFolderName = folderName == null ? "" : folderName;
             result.syncFolderFingerprint = fingerprint(
                     tree.getAuthority() + "|" + rootDocId);
@@ -1750,9 +2843,10 @@ public class SyncManager {
                                     + " 本（已處理 " + processed
                                     + " 本）"));
             if (scanned < 0)
-                result.note = "原始書庫路徑無法存取，請重新選擇"
+                result.note = appendNote(result.note,
+                        "原始書庫路徑無法存取，請重新選擇"
                         + "（掃描與上傳可能略過；下載不受影響，"
-                        + "仍存入本地同步目錄）。";
+                        + "仍存入本地同步目錄）");
 
             // Local books: fill in content hashes (migration + identity)
             // and verify the local file really is still readable — a
@@ -1768,9 +2862,15 @@ public class SyncManager {
                 SyncCore.Record r = b.toRecord();
                 if (r.hasLocalFile) {
                     boolean readable = false;
+                    beginStep("確認本機書籍可讀：《" + b.title + "》");
                     try (InputStream is = openIn(Uri.parse(b.uri))) {
+                        checkpoint();
                         readable = is.read() >= 0 || b.size == 0;
-                    } catch (Exception ignored) {}
+                        checkpoint();
+                        heartbeat();
+                    } catch (Exception e) {
+                        if (operationCancelled()) throw e;
+                    }
                     if (!readable) {
                         r.hasLocalFile = false;
                         result.localUnreadable++;
@@ -1781,10 +2881,11 @@ public class SyncManager {
                     stage(progress, 15, "計算書籍雜湊 " + hashDone + "/"
                             + hashNeeded + "《" + b.title + "》…");
                     try (InputStream is = openIn(Uri.parse(b.uri))) {
-                        String hash = SyncCore.sha256Hex(is);
+                        String hash = hashStream(is);
                         SyncCore.applyHash(r, hash);
                         b.applyRecord(r);
                     } catch (Exception e) {
+                        if (operationCancelled()) throw e;
                         r.localUnreadable = true;
                         result.skippedTitles.add(b.title
                                 + "（雜湊計算失敗，檔案讀不到："
@@ -1843,6 +2944,7 @@ public class SyncManager {
                 List<String> rawContents = new ArrayList<>();
                 for (Child pf : progressFiles) {
                     try {
+                        beginStep("讀取雲端進度檔「" + pf.name + "」…");
                         String json = readAll(pf.uri);
                         rawContents.add(pf.name + "\n" + json);
                         newestProgressModified = Math.max(
@@ -1870,6 +2972,19 @@ public class SyncManager {
                                     .fromJson(arr.getJSONObject(i))
                                     .toRecord());
                     } catch (Exception e) {
+                        if (operationCancelled()) throw e;
+                        if (ownName.equals(pf.name)) {
+                            // Our own file only: a half-written or
+                            // corrupt copy (e.g. cancelled direct
+                            // write by an older version) is safe to
+                            // ignore and rewrite below — local state
+                            // is the source for our own records, and
+                            // other devices' files are still read.
+                            result.note = appendNote(result.note,
+                                    "本裝置雲端進度檔損壞或上次寫入未完成，"
+                                    + "已略過並將重寫（其他裝置進度不受影響）");
+                            continue;
+                        }
                         // Abort: treating a failed read as "cloud is
                         // empty" and writing back would overwrite the
                         // other device's progress JSON.
@@ -1914,16 +3029,25 @@ public class SyncManager {
             Map<String, List<Child>> cloudFilesAll = new LinkedHashMap<>();
             for (Child dir : booksDirs) {
                 try {
-                    for (Child ch : listChildren(tree, dir.docId)) {
+                    for (Child ch : listChildren(tree, dir.docId,
+                            "列舉雲端 books/ 資料夾…")) {
                         cloudFileByName.put(ch.name, ch);
                         cloudFilesAll.computeIfAbsent(ch.name,
                                 k -> new ArrayList<>()).add(ch);
                     }
                 } catch (Exception e) {
+                    if (operationCancelled()) throw e;
                     result.note = appendNote(result.note,
                             "列舉雲端 books/ 資料夾失敗：" + e.getMessage());
                 }
             }
+            // Auto-merge duplicate books folders (books (1) etc.)
+            // into the canonical one before planning transfers,
+            // so downloads/uploads below use post-move locations.
+            // Failures keep files in place; merged reading above
+            // already covers them either way.
+            consolidateBooksDirs(tree, booksDirs, cloudFileByName,
+                    cloudFilesAll, progress, result);
             for (Child ch : rootChildren)
                 if (ch.name.startsWith(FALLBACK_PREFIX)) {
                     String bare = ch.name.substring(
@@ -1986,6 +3110,8 @@ public class SyncManager {
             allStats.addAll(remoteStats);
             List<ReadingStats.Entry> mergedStats =
                     ReadingStats.merge(allStats);
+            mergedStats.removeIf(e ->
+                    BookFormats.isSystemLogFile(e.title));
             SyncCore.Plan plan = SyncCore.plan(
                     localRecords, remoteRecords, cloudNames,
                     mergedTombstones, excludeComics);
@@ -2006,6 +3132,18 @@ public class SyncManager {
             result.progressDecisions.addAll(plan.progressDecisions);
             result.plannedUploads = plan.uploads.size();
             result.plannedDownloads = plan.downloads.size();
+            for (SyncCore.Record r : plan.noCloudFile)
+                result.downloadFailures.add("《" + r.title
+                        + "》雲端只有紀錄、沒有書檔"
+                        + "（請在有這本書的裝置同步上傳，"
+                        + "或確認兩台選的是同一個雲端資料夾）");
+            if (excludeComics)
+                for (BookStore.Book b : localBooks)
+                    if (b.uri.isEmpty()
+                            && SyncCore.isComicShelf(b.toRecord()))
+                        result.downloadFailures.add("《" + b.title
+                                + "》漫畫完全不同步開啟中，"
+                                + "未下載（點這本書可單本下載）");
             for (SyncCore.Record s : plan.skipped) {
                 boolean alreadyNamed = false;
                 for (String t : result.skippedTitles)
@@ -2023,10 +3161,11 @@ public class SyncManager {
                 if (copies == null) continue;
                 for (Child copy : copies) {
                     try {
-                        if (!DocumentsContract.deleteDocument(
-                                ctx.getContentResolver(), copy.uri))
+                        if (!deleteDocumentCancellable(copy.uri,
+                                "刪除雲端已移除書籍《" + name + "》…"))
                             throw new IOException("provider 拒絕刪除");
                     } catch (Exception e) {
+                        if (operationCancelled()) throw e;
                         result.deleteFailed++;
                         result.skippedTitles.add(name
                                 + "（雲端書檔刪除失敗，下次同步重試："
@@ -2038,26 +3177,88 @@ public class SyncManager {
                 stage(progress, 23, "刪除雲端已移除書籍 "
                         + result.deleted + " 本…");
 
-            // Ensure upload target: existing books/ folder if any,
-            // else create it; root+prefix fallback if creation fails.
+            // Ensure upload target: existing books/ folder if any
+            // (exact "books" preferred, else a "books (1)"-style
+            // duplicate — shared, never a new folder beside it),
+            // else create it; root+prefix fallback if creation
+            // fails. The root listing above may be minutes old by
+            // now (scan + hashing), and the other device may have
+            // created books/ meanwhile — that race is exactly how
+            // "books" + "books (1)" happened. So re-list the root
+            // immediately before creating and adopt any books
+            // folder that has appeared instead of creating another.
             Child booksDir = booksDirs.isEmpty() ? null : booksDirs.get(0);
             boolean useSubfolder = booksDir != null;
             if (!plan.uploads.isEmpty() && booksDir == null) {
                 try {
+                    for (Child ch : listChildren(tree, rootDocId,
+                            "建立前再次確認雲端 books/ 資料夾…"))
+                        if (SyncCore.isBooksDirName(ch.name)
+                                && (SyncCore.isDirectoryMime(ch.mime)
+                                || ch.mime == null
+                                || ch.mime.isEmpty()))
+                            booksDirs.add(ch);
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                    // Re-check failed: creating may duplicate, but
+                    // duplicates are merged on read from now on,
+                    // and blocking uploads on a listing hiccup is
+                    // worse. Fall through to create.
+                }
+                if (!booksDirs.isEmpty()) {
+                    booksDirs.sort((a, b) -> Integer.compare(
+                            SyncCore.booksDirRank(a.name),
+                            SyncCore.booksDirRank(b.name)));
+                    booksDir = booksDirs.get(0);
+                    useSubfolder = true;
+                    // The folder appeared after the plan was made:
+                    // drop uploads the other device already put
+                    // there, instead of uploading a second copy.
+                    try {
+                        List<String> present = new ArrayList<>();
+                        for (Child dir : booksDirs)
+                            for (Child f : listChildren(tree,
+                                    dir.docId,
+                                    "確認雲端 books/ 已有書籍…"))
+                                present.add(f.name);
+                        int before = plan.uploads.size();
+                        plan.uploads.removeIf(r ->
+                                SyncCore.findCloudFile(r, present)
+                                        != null);
+                        if (plan.uploads.size() < before)
+                            result.plannedUploads =
+                                    plan.uploads.size();
+                    } catch (Exception e) {
+                        if (operationCancelled()) throw e;
+                    }
+                }
+            }
+            if (!plan.uploads.isEmpty() && booksDir == null) {
+                try {
                     Uri parent = DocumentsContract.buildDocumentUriUsingTree(
                             tree, rootDocId);
-                    Uri created = DocumentsContract.createDocument(
-                            ctx.getContentResolver(), parent,
-                            DocumentsContract.Document.MIME_TYPE_DIR, BOOKS_DIR);
+                    Uri created = createDocumentCancellable(parent,
+                            DocumentsContract.Document.MIME_TYPE_DIR,
+                            BOOKS_DIR, "建立雲端 books/ 資料夾…");
                     if (created != null) {
                         booksDir = new Child();
                         booksDir.docId = DocumentsContract.getDocumentId(created);
                         booksDir.uri = DocumentsContract
                                 .buildDocumentUriUsingTree(tree, booksDir.docId);
-                        booksDir.name = BOOKS_DIR;
+                        // Adopt the provider's actual name: if the
+                        // other device won the race anyway, this
+                        // folder may really be "books (1)".
+                        String actual = queryDisplayName(created,
+                                "確認雲端 books/ 資料夾名稱…");
+                        booksDir.name = actual == null
+                                || actual.isEmpty()
+                                ? BOOKS_DIR : actual;
+                        booksDirs.add(booksDir);
                         useSubfolder = true;
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                }
                 if (!useSubfolder)
                     result.note = appendNote(result.note,
                             "雲端不支援建立 " + BOOKS_DIR
@@ -2085,15 +3286,24 @@ public class SyncManager {
                                     tree, rootDocId);
                     String name = useSubfolder ? r.cloudFile
                             : FALLBACK_PREFIX + r.cloudFile;
-                    created = DocumentsContract.createDocument(
-                            ctx.getContentResolver(), parent,
-                            BookFormats.mimeOf(r.format), name);
-                    if (created == null) throw new IOException("無法建立雲端檔案");
+                    // Temp name first: a cancel/timeout mid-upload
+                    // must not leave a partial file under the final
+                    // cloud name for other devices to download.
+                    String tempName = tempTransferName(name,
+                            TEMP_MARKER_UPLOADING);
+                    created = createDocumentCancellable(parent,
+                            BookFormats.mimeOf(r.format), tempName,
+                            "建立雲端上傳暫存檔《" + r.title + "》…");
+                    if (created == null)
+                        throw new IOException("無法建立雲端檔案");
+                    registerPendingCleanup(created);
                     long copied;
+                    beginStep("開啟本機書籍《" + r.title + "》…");
                     try (InputStream is = openIn(Uri.parse(local.uri));
-                         OutputStream os = ctx.getContentResolver()
-                                 .openOutputStream(created, "wt")) {
-                        if (os == null) throw new IOException("無法寫入雲端檔案");
+                         OutputStream os = openOut(created, "wt",
+                                 "開啟雲端上傳檔案《" + r.title + "》…")) {
+                        if (os == null)
+                            throw new IOException("無法寫入雲端檔案");
                         copied = copyStream(is, os, r.size, null, progress,
                                 pctFrom, pctTo,
                                 "上傳書籍 " + (i + 1) + "/" + upTotal
@@ -2102,10 +3312,33 @@ public class SyncManager {
                     if (r.size > 0 && copied != r.size)
                         throw new IOException("上傳位元組數不符（"
                                 + copied + "/" + r.size + "）");
+                    // Complete: rename temp to the final cloud name.
+                    Uri renamed = null;
+                    try {
+                        renamed = renameDocumentCancellable(created, name,
+                                "完成雲端上傳《" + r.title + "》…");
+                    } catch (Exception e) {
+                        if (operationCancelled()) throw e;
+                    }
+                    if (renamed != null) {
+                        clearPendingCleanup(created);
+                        created = renamed;
+                    } else {
+                        // Provider cannot rename: the bytes are
+                        // complete and size-verified, so keep the
+                        // temp-named file as the cloud file (exact
+                        // name recorded in progress) instead of
+                        // discarding a finished upload.
+                        result.note = appendNote(result.note,
+                                "《" + r.title + "》雲端不支援改名，"
+                                + "上傳檔保留暫存檔名，下載仍可進行");
+                        clearPendingCleanup(created);
+                    }
                     // Verify: provider may rename the file (extension
                     // handling); adopt the actual display name, then
                     // confirm it appears in a fresh cloud listing.
-                    String actualName = queryDisplayName(created);
+                    String actualName = queryDisplayName(created,
+                            "確認雲端上傳檔名《" + r.title + "》…");
                     if (actualName != null && !actualName.isEmpty()) {
                         r.cloudFile = useSubfolder ? actualName
                                 : actualName.startsWith(FALLBACK_PREFIX)
@@ -2123,13 +3356,19 @@ public class SyncManager {
                                 + "（上傳後雲端清單未確認，請稍後再同步一次）");
                     }
                 } catch (Exception e) {
+                    if (operationCancelled()) throw e;
                     result.skippedTitles.add(r.title
                             + "（上傳失敗：" + e.getMessage() + "）");
                     if (created != null) {
                         try {
-                            DocumentsContract.deleteDocument(
-                                    ctx.getContentResolver(), created);
-                        } catch (Exception ignored) {}
+                            if (deleteDocumentCancellable(created,
+                                    "清理上傳失敗的雲端暫存檔《"
+                                            + r.title + "》…"))
+                                clearPendingCleanup(created);
+                        } catch (Exception cleanup) {
+                            if (operationCancelled()) throw cleanup;
+                            // Pending marker stays for next sync.
+                        }
                     }
                 }
             }
@@ -2143,6 +3382,8 @@ public class SyncManager {
             // Same-title original copies, only inventoried when
             // something would download (hash cache makes this
             // cheap after the scan above).
+            if (!plan.downloads.isEmpty())
+                beginStep("檢查本地原始書庫是否已有同名書…");
             Map<String, Child> originalsForSkip = plan.downloads.isEmpty()
                     ? Collections.emptyMap() : originalInventory();
             int downTotal = plan.downloads.size();
@@ -2225,8 +3466,15 @@ public class SyncManager {
                                 + "（內容與紀錄不一致），已標記跳過"
                                 + "不再重試，可忽略；雲端檔更新後"
                                 + "會自動再試");
+                        result.downloadFailures.add("《" + r.title
+                                + "》雲端檔損壞"
+                                + "（內容與紀錄不一致），"
+                                + "已標記跳過不再自動重試；"
+                                + "請在上傳裝置重新同步修復，"
+                                + "或點這本書強制重新下載");
                         continue;
                     }
+                    checkpoint();
                     Downloaded downloaded = downloadBook(r, cloud, progress,
                             pctFrom, pctTo, i + 1, downTotal, result);
                     downloadedByKey.put(r.matchKey(), downloaded);
@@ -2247,12 +3495,23 @@ public class SyncManager {
                             + "已標記跳過不再重試，可忽略；"
                             + "請在上傳裝置重新同步修復雲端檔，"
                             + "更新後會自動再試");
+                    result.downloadFailures.add("《" + r.title
+                            + "》雲端檔損壞"
+                            + "（下載內容與紀錄不一致，已刪除），"
+                            + "已標記跳過不再自動重試；"
+                            + "請在上傳裝置重新同步修復，"
+                            + "或點這本書強制重新下載");
                 } catch (Exception e) {
+                    if (operationCancelled()) throw e;
                     result.skippedTitles.add(r.title
                             + "（下載失敗：" + e.getMessage() + "）");
+                    result.downloadFailures.add("《" + r.title
+                            + "》下載失敗：" + e.getMessage());
                 }
             }
 
+            // Hash-mismatch downloads above only noted; make
+            // sure they also surface as 未下載 reasons.
             stage(progress, 88, "合併閱讀進度…");
             // Books taking part in sync (write-back set). With
             // 漫畫完全不同步 this excludes comic-shelf books;
@@ -2285,7 +3544,8 @@ public class SyncManager {
             // them with a stale snapshot.
             try {
                 List<Child> freshFiles = new ArrayList<>();
-                for (Child ch : listChildren(tree, rootDocId))
+                for (Child ch : listChildren(tree, rootDocId,
+                        "寫回前重新列舉雲端資料夾…"))
                     if (SyncCore.isProgressFileName(ch.name))
                         freshFiles.add(ch);
                 if (!progressFingerprint(freshFiles)
@@ -2300,7 +3560,18 @@ public class SyncManager {
                     List<SyncCore.Record> freshKnown =
                             new ArrayList<>(localRecords);
                     for (Child pf : freshFiles) {
-                        String json = readAll(pf.uri);
+                        String json;
+                        try {
+                            beginStep("寫回前重新讀取雲端進度檔「"
+                                    + pf.name + "」…");
+                            json = readAll(pf.uri);
+                            if (!json.trim().isEmpty())
+                                new JSONObject(json);
+                        } catch (Exception e) {
+                            if (operationCancelled()) throw e;
+                            if (ownName.equals(pf.name)) continue;
+                            throw e;
+                        }
                         if (json.trim().isEmpty()) continue;
                         JSONObject freshRoot = new JSONObject(json);
                         JSONArray del = freshRoot.optJSONArray("deleted");
@@ -2381,6 +3652,7 @@ public class SyncManager {
             } catch (IOException e) {
                 throw e;
             } catch (Exception e) {
+                if (operationCancelled()) throw e;
                 throw new IOException("寫回前重新讀取雲端進度失敗，已中止同步"
                         + "（未寫回雲端，避免覆蓋其他裝置進度）："
                         + e.getMessage());
@@ -2403,7 +3675,8 @@ public class SyncManager {
                     new ArrayList<>(mergedBooks);
             if (excludeComics) {
                 for (BookStore.Book b : localBooks) {
-                    if (!SyncCore.isComicShelf(b.toRecord()))
+                    if (!SyncCore.isComicShelf(b.toRecord())
+                            || SyncCore.isSystemLogRecord(b.toRecord()))
                         continue;
                     boolean represented = false;
                     for (BookStore.Book m : mergedBooks)
@@ -2473,13 +3746,14 @@ public class SyncManager {
                 prefs.edit().putLong("lastSyncTime",
                         System.currentTimeMillis()).apply();
                 setStatus(result.status);
-                return result;
+                return;
             }
             if (progressFile == null) {
                 // Double-check the listing before creating a new JSON:
                 // if a progress file is actually there, our first
                 // listing missed it and writing would clobber it.
-                for (Child ch : listChildren(tree, rootDocId)) {
+                for (Child ch : listChildren(tree, rootDocId,
+                        "建立進度檔前再次列舉雲端資料夾…")) {
                     if (ownName.equals(ch.name))
                         throw new IOException("雲端進度檔列舉不一致"
                                 + "（第二次列舉才找到進度檔），已中止同步"
@@ -2488,41 +3762,9 @@ public class SyncManager {
             }
             byte[] bytes = buildProgressBytes(mergedBooks,
                     writeTombstones, writeAnnotations, writeStats);
-            Uri progressUri;
-            if (progressFile != null) {
-                progressUri = progressFile.uri;
-            } else {
-                Uri parent = DocumentsContract.buildDocumentUriUsingTree(
-                        tree, rootDocId);
-                progressUri = DocumentsContract.createDocument(
-                        ctx.getContentResolver(), parent,
-                        "application/json", ownName);
-                if (progressUri == null)
-                    throw new IOException("無法在同步資料夾建立檔案");
-            }
             long writeStartedAt = System.currentTimeMillis();
-            try (OutputStream os = ctx.getContentResolver()
-                    .openOutputStream(progressUri, "wt")) {
-                if (os == null) throw new IOException("無法寫入同步檔案");
-                os.write(bytes);
-                os.flush();
-            }
-            // v1.13: write ONLY our own device file (every duplicate
-            // copy of that same name, if the provider made some).
-            // Legacy and other devices' files are never overwritten.
-            for (Child pf : progressFiles) {
-                if (!ownName.equals(pf.name)) continue;
-                if (pf.uri.equals(progressUri)) continue;
-                try (OutputStream os = ctx.getContentResolver()
-                        .openOutputStream(pf.uri, "wt")) {
-                    if (os != null) { os.write(bytes); os.flush(); }
-                } catch (Exception e) {
-                    result.note = appendNote(result.note,
-                            "同名進度檔副本（指紋 "
-                            + fingerprint(pf.docId)
-                            + "）寫入失敗：" + e.getMessage());
-                }
-            }
+            Uri progressUri = writeProgressAtomically(tree, rootDocId,
+                    ownName, bytes, progressFiles, result, "");
             // Write-back verification (v1.11): read the progress file
             // back and confirm every merged record (count + progress
             // + updatedAt) is really there. Drive may create a
@@ -2531,7 +3773,7 @@ public class SyncManager {
             // short wait covers provider propagation lag.
             String verifyError = verifyProgressWrite(progressUri, mergedBooks, writeTombstones);
             if (verifyError != null) {
-                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+                sleepCancellable(1500L, "等待雲端進度檔寫入生效…");
                 verifyError = verifyProgressWrite(progressUri, mergedBooks, writeTombstones);
             }
             if (verifyError != null)
@@ -2566,7 +3808,8 @@ public class SyncManager {
             for (int attempt = 0; attempt < 2 && listingNote == null;
                     attempt++) {
                 try {
-                    for (Child ch : listChildren(tree, rootDocId)) {
+                    for (Child ch : listChildren(tree, rootDocId,
+                            "寫回後確認雲端清單…")) {
                         if (!ownName.equals(ch.name)) continue;
                         if (ch.size == bytes.length
                                 || ch.modified >= writeStartedAt - 5000) {
@@ -2581,10 +3824,12 @@ public class SyncManager {
                             break;
                         }
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                }
                 if (listingNote == null && attempt == 0) {
-                    try { Thread.sleep(1500); }
-                    catch (InterruptedException ignored) {}
+                    sleepCancellable(1500L,
+                            "等待雲端清單更新…");
                 }
             }
             result.note = appendNote(result.note, listingNote != null
@@ -2642,7 +3887,8 @@ public class SyncManager {
                         && noFile == 0)
                     sb.append("原因不明，請回報此訊息");
             }
-            if (result.plannedDownloads == 0) {
+            if (result.plannedDownloads == 0
+                    && result.downloadFailures.isEmpty()) {
                 sb.append("；未下載原因：");
                 if (result.cloudBooks == 0 && result.cloudFiles == 0)
                     sb.append("雲端資料夾裡沒有書籍紀錄也沒有書籍檔"
@@ -2654,6 +3900,18 @@ public class SyncManager {
                             + "請在該裝置再同步一次）");
                 else
                     sb.append("雲端的書都已在本機");
+            }
+            if (!result.downloadFailures.isEmpty()) {
+                sb.append("；仍未下載 ")
+                  .append(result.downloadFailures.size())
+                  .append(" 本：");
+                int show = Math.min(3, result.downloadFailures.size());
+                sb.append(String.join("；",
+                        result.downloadFailures.subList(0, show)));
+                if (result.downloadFailures.size() > show)
+                    sb.append("；等 ")
+                      .append(result.downloadFailures.size())
+                      .append(" 本（點該書看原因）");
             }
             if (!result.syncFolderName.isEmpty())
                 sb.append("；同步資料夾：").append(result.syncFolderName)
@@ -2686,15 +3944,16 @@ public class SyncManager {
                     .putString("lastProgressContentFingerprint",
                             cloudContentFingerprint).apply();
             setStatus(result.status);
-            return result;
+            return;
         } catch (Exception e) {
+            if (operationCancelled()) throw e;
             result.status = "同步失敗：" + e.getMessage()
                     + "（雲端 " + result.cloudBooks + " 本／雲端檔案 "
                     + result.cloudFiles + " 個、本機 " + result.localBooks
                     + " 本、應下載 " + result.plannedDownloads
                     + " 本、實際下載 " + result.downloaded + " 本）";
             setStatus(result.status);
-            return result;
+            return;
         }
     }
 
@@ -2760,6 +4019,7 @@ public class SyncManager {
                                        List<BookStore.Book> mergedBooks,
                                        List<SyncCore.Tombstone> tombstones) {
         try {
+            beginStep("讀回驗證雲端進度檔…");
             String json = readAll(progressUri);
             JSONArray arr = new JSONObject(json).optJSONArray("books");
             if (arr == null) return "讀回的進度檔沒有 books 清單";
@@ -2795,6 +4055,8 @@ public class SyncManager {
             }
             return null;
         } catch (Exception e) {
+            if (operationCancelled())
+                throw new IllegalStateException(e);
             return "讀回失敗：" + e.getMessage();
         }
     }
@@ -2812,17 +4074,199 @@ public class SyncManager {
     }
 
     private String queryDisplayName(Uri docUri) {
+        return queryDisplayName(docUri, null);
+    }
+
+    private String queryDisplayName(Uri docUri, String stepLabel) {
         try {
-            Cursor c = ctx.getContentResolver().query(docUri,
+            Cursor c = queryCancellable(docUri,
                     new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
-                    null, null, null);
+                    stepLabel);
             if (c != null) {
                 try {
                     if (c.moveToFirst() && !c.isNull(0)) return c.getString(0);
                 } finally { c.close(); }
             }
+        } catch (SyncOperation.CancelledException e) {
+            throw new IllegalStateException(e);
         } catch (Exception ignored) {}
         return null;
+    }
+
+    /**
+     * Auto-consolidate duplicate cloud books folders (Kang
+     * 2026-12-14: "books" + "books (1)" from two devices creating
+     * books/ at once; he asked for automatic merging, no manual
+     * cleanup). Books in duplicate folders are MOVED into the
+     * canonical folder (exact "books" if present, else the
+     * lowest-numbered duplicate), then the emptied duplicate
+     * folder is deleted. Safety rules, in order:
+     *  - a file is only moved, never copied-then-deleted by us;
+     *    if the provider refuses the move the file stays put and
+     *    merged reading (cloudFileByName/cloudFilesAll) still
+     *    sees it, so no book is ever lost to consolidation;
+     *  - a same-name file already in the canonical folder makes
+     *    the duplicate copy redundant only when the size also
+     *    matches (cloud names embed the content-hash prefix, so
+     *    same name + same size = same book); only then is the
+     *    duplicate copy deleted. Same name, different size:
+     *    both are kept and reported;
+     *  - subfolders and temp transfer files are left alone;
+     *  - the duplicate folder is deleted only after a fresh
+     *    listing proves it empty.
+     * cloudFileByName/cloudFilesAll and booksDirs are updated in
+     * place so the rest of this sync uses post-move locations.
+     */
+    private void consolidateBooksDirs(Uri tree, List<Child> booksDirs,
+            Map<String, Child> cloudFileByName,
+            Map<String, List<Child>> cloudFilesAll,
+            ProgressListener progress, Result result)
+            throws Exception {
+        if (booksDirs.size() < 2) return;
+        Child canonical = booksDirs.get(0);
+        stage(progress, 21, "合併雲端重複的 books 資料夾…");
+        Map<String, Child> canonicalByName = new LinkedHashMap<>();
+        try {
+            for (Child ch : listChildren(tree, canonical.docId,
+                    "列舉雲端 " + canonical.name + " 資料夾…"))
+                canonicalByName.put(ch.name, ch);
+        } catch (Exception e) {
+            if (operationCancelled()) throw e;
+            result.note = appendNote(result.note,
+                    "雲端有 " + booksDirs.size() + " 個 books 資料夾，"
+                    + "自動合併前列舉失敗（" + e.getMessage()
+                    + "），本次先合併讀取，下次同步再試");
+            return;
+        }
+        int moved = 0, redundantDeleted = 0, kept = 0, foldersRemoved = 0;
+        List<Child> remainingDirs = new ArrayList<>();
+        remainingDirs.add(canonical);
+        for (int d = 1; d < booksDirs.size(); d++) {
+            Child dup = booksDirs.get(d);
+            List<Child> dupChildren;
+            try {
+                dupChildren = listChildren(tree, dup.docId,
+                        "列舉雲端 " + dup.name + " 資料夾…");
+            } catch (Exception e) {
+                if (operationCancelled()) throw e;
+                kept++;
+                remainingDirs.add(dup);
+                result.note = appendNote(result.note,
+                        "雲端 " + dup.name + " 列舉失敗（"
+                        + e.getMessage() + "），保留原狀合併讀取");
+                continue;
+            }
+            for (Child ch : dupChildren) {
+                checkpoint();
+                if (SyncCore.isDirectoryMime(ch.mime)
+                        || isTempTransferName(ch.name)) {
+                    kept++;
+                    continue;
+                }
+                Child existing = canonicalByName.get(ch.name);
+                if (existing != null) {
+                    if (existing.size == ch.size && ch.size > 0) {
+                        // Same cloud name (hash prefix embedded)
+                        // and same size: the duplicate copy is
+                        // redundant; the canonical copy stays.
+                        try {
+                            if (deleteDocumentCancellable(ch.uri,
+                                    "刪除重複雲端書檔《" + ch.name
+                                    + "》…")) {
+                                redundantDeleted++;
+                                List<Child> copies =
+                                        cloudFilesAll.get(ch.name);
+                                if (copies != null)
+                                    copies.removeIf(c ->
+                                            c.docId.equals(ch.docId));
+                                cloudFileByName.put(ch.name, existing);
+                            } else kept++;
+                        } catch (Exception e) {
+                            if (operationCancelled()) throw e;
+                            kept++;
+                        }
+                    } else {
+                        kept++;
+                        result.note = appendNote(result.note,
+                                "《" + ch.name + "》在 " + canonical.name
+                                + " 與 " + dup.name
+                                + " 都有但大小不同，兩份都保留");
+                    }
+                    continue;
+                }
+                try {
+                    Uri movedUri = moveDocumentCancellable(ch.uri,
+                            dup.uri, canonical.uri,
+                            "搬移雲端書籍《" + ch.name + "》到 "
+                            + canonical.name + "…");
+                    if (movedUri == null) {
+                        kept++;
+                        continue;
+                    }
+                    // Adopt post-move identity everywhere this
+                    // sync already references the file.
+                    String newDocId = DocumentsContract
+                            .getDocumentId(movedUri);
+                    for (List<Child> copies : cloudFilesAll.values())
+                        for (Child c : copies)
+                            if (c.docId.equals(ch.docId)) {
+                                c.docId = newDocId;
+                                c.uri = DocumentsContract
+                                        .buildDocumentUriUsingTree(
+                                                tree, newDocId);
+                            }
+                    ch.docId = newDocId;
+                    ch.uri = DocumentsContract
+                            .buildDocumentUriUsingTree(tree, newDocId);
+                    canonicalByName.put(ch.name, ch);
+                    cloudFileByName.put(ch.name, ch);
+                    moved++;
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                    kept++;
+                    result.note = appendNote(result.note,
+                            "《" + ch.name + "》從 " + dup.name
+                            + " 搬移失敗（" + e.getMessage()
+                            + "），保留原處合併讀取，下次同步再試");
+                }
+            }
+            // Delete the duplicate folder only once a fresh
+            // listing proves it empty.
+            boolean removed = false;
+            try {
+                if (listChildren(tree, dup.docId,
+                        "確認雲端 " + dup.name + " 已搬空…").isEmpty()
+                        && deleteDocumentCancellable(dup.uri,
+                                "刪除已搬空的雲端 " + dup.name
+                                + " 資料夾…")) {
+                    removed = true;
+                    foldersRemoved++;
+                }
+            } catch (Exception e) {
+                if (operationCancelled()) throw e;
+            }
+            if (!removed) remainingDirs.add(dup);
+        }
+        booksDirs.clear();
+        booksDirs.addAll(remainingDirs);
+        if (moved > 0 || redundantDeleted > 0 || foldersRemoved > 0)
+            result.note = appendNote(result.note,
+                    "雲端重複 books 資料夾已自動合併：搬移 " + moved
+                    + " 本到 " + canonical.name
+                    + (redundantDeleted > 0
+                            ? "、刪除重複副本 " + redundantDeleted + " 本"
+                            : "")
+                    + (foldersRemoved > 0
+                            ? "、移除空資料夾 " + foldersRemoved + " 個"
+                            : "")
+                    + (kept > 0
+                            ? "；另有 " + kept
+                                    + " 項保留原處合併讀取"
+                            : ""));
+        else if (kept > 0)
+            result.note = appendNote(result.note,
+                    "雲端重複 books 資料夾本次未能自動合併，"
+                    + "已合併讀取（書不會遺失），下次同步再試");
     }
 
     /** Re-list the cloud folder after an upload and confirm the book
@@ -2837,15 +4281,22 @@ public class SyncManager {
             dirs.add(uploadDir);
         for (Child dir : dirs) {
             try {
-                for (Child ch : listChildren(tree, dir.docId))
+                for (Child ch : listChildren(tree, dir.docId,
+                        "上傳後確認雲端清單…"))
                     names.add(ch.name);
+            } catch (SyncOperation.CancelledException e) {
+                throw new IllegalStateException(e);
             } catch (Exception ignored) {}
         }
         try {
-            for (Child ch : listChildren(tree, rootDocId))
+            for (Child ch : listChildren(tree, rootDocId,
+                    "上傳後確認雲端清單…"))
                 if (ch.name.startsWith(FALLBACK_PREFIX))
                     names.add(ch.name.substring(FALLBACK_PREFIX.length()));
+        } catch (SyncOperation.CancelledException e) {
+            throw new IllegalStateException(e);
         } catch (Exception ignored) {}
+        checkpointUnchecked();
         return SyncCore.findCloudFile(r, names);
     }
 
@@ -2874,11 +4325,13 @@ public class SyncManager {
         public int deleted = 0;
         public long bytes = 0;
         public int failed = 0;
+        public String note = "";
     }
 
     /** Content hash of a found file, using the scan hash cache
      *  (docKey -> hash|size|modified) when it still matches. */
     private String hashChildCached(Child ch, JSONObject cache) {
+        beginStep("檢查書籍內容：《" + ch.name + "》");
         String docKey = ch.uri.getAuthority() + "|" + ch.docId;
         try {
             String[] parts = cache.optString(docKey, "").split("\\|");
@@ -2888,13 +4341,15 @@ public class SyncManager {
                 return parts[0];
         } catch (Exception ignored) {}
         try (InputStream is = openIn(ch.uri)) {
-            String hash = SyncCore.sha256Hex(is);
+            String hash = hashStream(is);
             try {
                 cache.put(docKey,
                         hash + "|" + ch.size + "|" + ch.modified);
             } catch (Exception ignored) {}
             return hash;
         } catch (Exception e) {
+            if (operationCancelled())
+                throw new IllegalStateException(e);
             return null;
         }
     }
@@ -2915,19 +4370,26 @@ public class SyncManager {
                     collectTree(path,
                             DocumentsContract.getTreeDocumentId(path),
                             describeOriginalPath(path),
+                            BookFormats.hasComicFolder(
+                                    DocumentsContract.getTreeDocumentId(path)),
                             found::add, new HashSet<>(), 0, new int[1]);
                 } else {
                     Child one = querySingleFile(path);
                     if (one != null) found.add(one);
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                if (operationCancelled())
+                    throw new IllegalStateException(e);
                 // One inaccessible path must not block the rest.
             }
         }
         for (Child ch : found) {
+            checkpointUnchecked();
+            heartbeat();
             String format = BookFormats.fromName(ch.name);
             if (format.isEmpty()) format = BookFormats.fromMime(ch.mime);
             if (format.isEmpty() || "doc".equals(format)) continue;
+            if (BookFormats.isSystemLogFile(ch.name)) continue;
             if (SyncCore.isDirectoryMime(ch.mime)) continue;
             String hash = hashChildCached(ch, cache);
             if (hash != null && !byHash.containsKey(hash))
@@ -2957,11 +4419,16 @@ public class SyncManager {
                 try {
                     String rootDocId = DocumentsContract
                             .getTreeDocumentId(syncTree);
-                    for (Child ch : listChildren(syncTree, rootDocId)) {
+                    for (Child ch : listChildren(syncTree, rootDocId,
+                            "列舉本地同步目錄…")) {
+                        checkpointUnchecked();
+                        heartbeat();
                         if (SyncCore.isDirectoryMime(ch.mime)) continue;
                         if (seen.add(ch.uri.toString())) out.add(ch);
                     }
                 } catch (Exception e) {
+                    if (operationCancelled())
+                        throw new IllegalStateException(e);
                     report.note = appendNote(report.note,
                             "本地同步目錄無法存取，已略過："
                             + e.getMessage());
@@ -2993,7 +4460,36 @@ public class SyncManager {
      * size as an original book, or a name embedding its hash).
      * Blocking; background thread only.
      */
-    public synchronized DuplicateReport findSyncDuplicates() {
+    public DuplicateReport findSyncDuplicates() {
+        SyncOperation.Control implicit =
+                beginImplicitOperation("檢查重複副本");
+        boolean acquired = false;
+        try {
+            acquired = acquireScanLock();
+            return findSyncDuplicatesLocked();
+        } catch (SyncOperation.CancelledException e) {
+            DuplicateReport report = new DuplicateReport();
+            SyncOperation.Control c = CURRENT_OPERATION.get();
+            report.note = c == null ? e.getMessage()
+                    : SyncOperation.cancelledStatus(c, false);
+            return report;
+        } catch (IllegalStateException e) {
+            if (e.getCause() instanceof
+                    SyncOperation.CancelledException) {
+                DuplicateReport report = new DuplicateReport();
+                SyncOperation.Control c = CURRENT_OPERATION.get();
+                report.note = c == null ? e.getCause().getMessage()
+                        : SyncOperation.cancelledStatus(c, false);
+                return report;
+            }
+            throw e;
+        } finally {
+            releaseScanLock(acquired);
+            endImplicitOperation(implicit);
+        }
+    }
+
+    private DuplicateReport findSyncDuplicatesLocked() {
         DuplicateReport report = new DuplicateReport();
         if (getOriginalPaths().isEmpty()) {
             report.note = "尚未加入原始書庫路徑，無法判斷哪些"
@@ -3024,10 +4520,13 @@ public class SyncManager {
                     && originalPrefixes.contains(prefix))
                     || originals.containsKey(stripExt(ch.name));
             if (!plausible) continue;
+            beginStep("檢查下載副本：《" + ch.name + "》");
             String hash;
             try (InputStream is = openIn(ch.uri)) {
-                hash = SyncCore.sha256Hex(is);
+                hash = hashStream(is);
             } catch (Exception unreadable) {
+                if (operationCancelled())
+                    throw new IllegalStateException(unreadable);
                 continue; // cannot prove duplicate: hands off
             }
             LocalDirs.DuplicateCopy c = new LocalDirs.DuplicateCopy();
@@ -3074,7 +4573,40 @@ public class SyncManager {
      * removed, so nothing is left pointing at a deleted file.
      * Blocking; background thread only.
      */
-    public synchronized DuplicateCleanup deleteSyncDuplicates(
+    public DuplicateCleanup deleteSyncDuplicates(
+            List<LocalDirs.DuplicateCopy> copies) {
+        SyncOperation.Control implicit =
+                beginImplicitOperation("清理重複副本");
+        boolean acquired = false;
+        try {
+            acquired = acquireScanLock();
+            return deleteSyncDuplicatesLocked(copies);
+        } catch (SyncOperation.CancelledException e) {
+            DuplicateCleanup result = new DuplicateCleanup();
+            result.failed = copies == null ? 0 : copies.size();
+            SyncOperation.Control c = CURRENT_OPERATION.get();
+            result.note = c == null ? e.getMessage()
+                    : SyncOperation.cancelledStatus(c, false);
+            return result;
+        } catch (IllegalStateException e) {
+            if (e.getCause() instanceof
+                    SyncOperation.CancelledException) {
+                DuplicateCleanup result = new DuplicateCleanup();
+                result.failed = copies == null ? 0 : copies.size();
+                SyncOperation.Control c = CURRENT_OPERATION.get();
+                result.note = c == null
+                        ? e.getCause().getMessage()
+                        : SyncOperation.cancelledStatus(c, false);
+                return result;
+            }
+            throw e;
+        } finally {
+            releaseScanLock(acquired);
+            endImplicitOperation(implicit);
+        }
+    }
+
+    private DuplicateCleanup deleteSyncDuplicatesLocked(
             List<LocalDirs.DuplicateCopy> copies) {
         DuplicateCleanup result = new DuplicateCleanup();
         if (copies == null || copies.isEmpty()) return result;
@@ -3082,6 +4614,7 @@ public class SyncManager {
         List<BookStore.Book> books = store.load();
         boolean booksChanged = false;
         for (LocalDirs.DuplicateCopy copy : copies) {
+            beginStep("清理重複副本：《" + copy.name + "》");
             try {
                 Child original = originals.get(copy.hash);
                 if (original == null)
@@ -3093,13 +4626,13 @@ public class SyncManager {
                     throw new IOException("位於原始書庫內，不刪除");
                 String originalHash;
                 try (InputStream is = openIn(original.uri)) {
-                    originalHash = SyncCore.sha256Hex(is);
+                    originalHash = hashStream(is);
                 }
                 if (!copy.hash.equals(originalHash))
                     throw new IOException("原始檔案內容已改變");
                 String copyHash;
                 try (InputStream is = openIn(copyUri)) {
-                    copyHash = SyncCore.sha256Hex(is);
+                    copyHash = hashStream(is);
                 }
                 if (!copy.hash.equals(copyHash))
                     throw new IOException("副本內容已改變");
@@ -3118,20 +4651,171 @@ public class SyncManager {
                 }
                 boolean deleted;
                 if ("file".equals(copyUri.getScheme())) {
+                    checkpoint();
                     deleted = new File(copyUri.getPath()).delete();
+                    checkpoint();
+                    heartbeat();
                 } else {
-                    deleted = DocumentsContract.deleteDocument(
-                            ctx.getContentResolver(), copyUri);
+                    deleted = deleteDocumentCancellable(copyUri,
+                            "刪除重複副本：《" + copy.name + "》");
                 }
                 if (!deleted) throw new IOException("provider 拒絕刪除");
                 result.deleted++;
                 result.bytes += copy.size;
             } catch (Exception e) {
+                if (operationCancelled()) {
+                    if (booksChanged) store.save(books);
+                    throw new IllegalStateException(e);
+                }
                 result.failed++;
             }
         }
         if (booksChanged) store.save(books);
         return result;
+    }
+
+
+    /** Explicit one-book download (user tapped a 未下載 book):
+     *  bypasses 漫畫完全不同步 for this book only — the file is
+     *  fetched, but no cloud progress is written and nothing is
+     *  uploaded, so the no-sync rule otherwise stands. With
+     *  force=true a proven-bad cloud file marker is cleared and
+     *  the transfer is retried once at the user's request.
+     *  Blocking; call from a background thread. The returned
+     *  Result carries ok/downloaded, or downloadFailures with
+     *  the plain-language reason. */
+    public Result downloadSingleBook(BookStore.Book book, boolean force,
+                                     ProgressListener progress) {
+        return downloadSingleBook(newSyncHandle("單本下載"),
+                book, force, progress);
+    }
+
+    public Result downloadSingleBook(SyncHandle handle,
+                                     BookStore.Book book, boolean force,
+                                     ProgressListener progress) {
+        Result result = new Result();
+        executeSyncOperation(handle, progress, false, false, result,
+                () -> downloadSingleBookLocked(
+                        book, force, progress, result));
+        if ((result.cancelled || result.timedOut || result.busy)
+                && result.downloadFailures.isEmpty()
+                && result.status != null && !result.status.isEmpty())
+            result.downloadFailures.add(result.status);
+        return result;
+    }
+
+    private void downloadSingleBookLocked(BookStore.Book book,
+            boolean force, ProgressListener progress, Result result)
+            throws Exception {
+            try {
+                Uri tree = getFolderUri();
+                if (tree == null) throw new IOException(
+                        "尚未選擇同步資料夾");
+                stage(progress, 3, "清理上次未完成的傳輸暫存檔…");
+                cleanupPendingTransfers(result);
+                stage(progress, 5, "連接雲端資料夾…");
+                String rootDocId = DocumentsContract.getTreeDocumentId(tree);
+                List<Child> rootChildren = listChildren(tree, rootDocId,
+                        "列舉雲端同步資料夾…");
+                Map<String, Child> cloudFileByName = new LinkedHashMap<>();
+                for (Child ch : rootChildren) {
+                    // Include "books (1)"-style duplicates: the
+                    // book may live in the renamed copy.
+                    if (SyncCore.isBooksDirName(ch.name)
+                            && (SyncCore.isDirectoryMime(ch.mime)
+                            || ch.mime == null || ch.mime.isEmpty())) {
+                        for (Child f : listChildren(tree, ch.docId,
+                                "列舉雲端 books/ 資料夾…"))
+                            cloudFileByName.put(f.name, f);
+                    } else if (ch.name.startsWith(FALLBACK_PREFIX)) {
+                        cloudFileByName.put(ch.name.substring(
+                                FALLBACK_PREFIX.length()), ch);
+                    }
+                }
+                SyncCore.Record r = book.toRecord();
+                Child cloud = null;
+                if (r.hash.length() >= 12)
+                    for (Map.Entry<String, Child> e
+                            : cloudFileByName.entrySet())
+                        if (r.hash.startsWith(String.valueOf(
+                                SyncCore.hashPrefixOfCloudFile(
+                                        e.getKey())))) {
+                            cloud = e.getValue();
+                            break;
+                        }
+                if (cloud == null)
+                    cloud = cloudFileByName.get(r.cloudFile);
+                if (cloud == null)
+                    cloud = cloudFileByName.get(SyncCore.findCloudFile(
+                            r, new ArrayList<>(cloudFileByName.keySet())));
+                if (cloud == null) {
+                    result.downloadFailures.add("《" + book.title
+                            + "》雲端只有紀錄、沒有書檔"
+                            + "（請在有這本書的裝置同步上傳，"
+                            + "或確認兩台選的是同一個雲端資料夾）");
+                    result.status = result.downloadFailures.get(0);
+                    return;
+                }
+                Set<String> bad = loadBadCloudFiles();
+                boolean knownBad = SyncCore.isBadCloudFile(bad, r.hash,
+                        cloud.name, cloud.size, cloud.modified)
+                        || SyncCore.cloudFileHashMismatch(r.hash, cloud.name);
+                if (knownBad && !force) {
+                    result.downloadFailures.add("《" + book.title
+                            + "》雲端檔損壞（內容與紀錄不一致），"
+                            + "已標記跳過不再自動重試；"
+                            + "請在上傳裝置重新同步修復，"
+                            + "或強制重新下載");
+                    result.status = result.downloadFailures.get(0);
+                    return;
+                }
+                if (knownBad) {
+                    bad.remove(SyncCore.badCloudFileKey(r.hash,
+                            cloud.name, cloud.size, cloud.modified));
+                    saveBadCloudFiles(bad);
+                }
+                stage(progress, 10, "下載《" + book.title + "》…");
+                Downloaded downloaded;
+                try {
+                    downloaded = downloadBook(r, cloud, progress,
+                            10, 95, 1, 1, result);
+                } catch (HashMismatchException e) {
+                if (operationCancelled()) throw e;
+                    bad.add(SyncCore.badCloudFileKey(r.hash,
+                            cloud.name, cloud.size, cloud.modified));
+                    saveBadCloudFiles(bad);
+                    throw e;
+                }
+                List<BookStore.Book> books = store.load();
+                for (BookStore.Book b : books) {
+                    if (!SyncCore.sameBook(b.toRecord(), r)) continue;
+                    b.uri = downloaded.uri;
+                    if (!downloaded.hash.isEmpty()) b.hash = downloaded.hash;
+                    b.cloudFile = cloud.name;
+                }
+                store.save(books);
+                book.uri = downloaded.uri;
+                if (!downloaded.hash.isEmpty()) book.hash = downloaded.hash;
+                book.cloudFile = cloud.name;
+                result.downloaded = 1;
+                result.ok = true;
+                result.status = "已下載《" + book.title + "》";
+                stage(progress, 100, result.status);
+                return;
+            } catch (HashMismatchException e) {
+                if (operationCancelled()) throw e;
+                result.downloadFailures.add("《" + book.title
+                        + "》雲端檔損壞（下載內容與紀錄不一致，"
+                        + "已刪除）；請在上傳裝置重新同步修復雲端檔");
+                result.status = result.downloadFailures.get(0);
+                return;
+            } catch (Exception e) {
+                if (operationCancelled()) throw e;
+                result.downloadFailures.add("《" + book.title
+                        + "》下載失敗：" + e.getMessage());
+                result.status = result.downloadFailures.get(0);
+                return;
+            }
     }
 
     /** A downloaded book: where it landed + its verified content hash
@@ -3200,7 +4884,8 @@ public class SyncManager {
             try {
                 String rootDocId = DocumentsContract.getTreeDocumentId(syncTree);
                 Map<String, Child> byName = new LinkedHashMap<>();
-                for (Child ch : listChildren(syncTree, rootDocId))
+                for (Child ch : listChildren(syncTree, rootDocId,
+                        "列舉本地同步目錄…"))
                     byName.put(ch.name, ch);
                 // Hash only plausible candidate names (desired name,
                 // hash-suffixed fallback, numbered variants).
@@ -3213,9 +4898,11 @@ public class SyncManager {
                             || name.equals(fallback)
                             || name.startsWith(stripExt(fallback) + "__");
                     if (!candidate) continue;
+                    beginStep("檢查本地同步目錄既有檔案「" + name + "」…");
                     try (InputStream is = openIn(e.getValue().uri)) {
-                        existingHashes.put(name, SyncCore.sha256Hex(is));
+                        existingHashes.put(name, hashStream(is));
                     } catch (Exception unreadable) {
+                        if (operationCancelled()) throw unreadable;
                         existingHashes.put(name, null); // conflict: keep hands off
                     }
                 }
@@ -3234,13 +4921,20 @@ public class SyncManager {
                 Uri parent = DocumentsContract.buildDocumentUriUsingTree(
                         syncTree, rootDocId);
                 String mime = BookFormats.mimeOf(r.format);
-                created = DocumentsContract.createDocument(
-                        ctx.getContentResolver(), parent, mime, choice.name);
+                // Temp name first: a cancel/timeout mid-download
+                // must not leave a partial file under the final
+                // local name to be mistaken for the book.
+                String tempName = tempTransferName(choice.name,
+                        TEMP_MARKER_DOWNLOADING);
+                created = createDocumentCancellable(parent, mime,
+                        tempName, "建立本地下載暫存檔《" + r.title + "》…");
                 if (created == null) throw new IOException("無法建立檔案");
+                registerPendingCleanup(created);
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
+                beginStep("開啟雲端書檔《" + r.title + "》…");
                 try (InputStream is = openIn(cloud.uri);
-                     OutputStream os = ctx.getContentResolver()
-                             .openOutputStream(created, "wt")) {
+                     OutputStream os = openOut(created, "wt",
+                             "開啟本地下載檔案《" + r.title + "》…")) {
                     if (os == null) throw new IOException("無法寫入本地同步目錄");
                     copyStream(is, os, r.size, md, progress,
                             pctFrom, pctTo, label);
@@ -3248,10 +4942,33 @@ public class SyncManager {
                 String downloadedHash = hexOf(md.digest());
                 if (!r.hash.isEmpty() && !r.hash.equals(downloadedHash)) {
                     try {
-                        DocumentsContract.deleteDocument(
-                                ctx.getContentResolver(), created);
-                    } catch (Exception ignored) {}
+                        if (deleteDocumentCancellable(created,
+                                "刪除下載內容不一致的暫存檔《"
+                                        + r.title + "》…"))
+                            clearPendingCleanup(created);
+                    } catch (Exception cleanup) {
+                        if (operationCancelled()) throw cleanup;
+                    }
                     throw new HashMismatchException();
+                }
+                Uri renamed = null;
+                try {
+                    renamed = renameDocumentCancellable(created,
+                            choice.name, "完成本地下載《" + r.title + "》…");
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                }
+                if (renamed != null) {
+                    clearPendingCleanup(created);
+                    created = renamed;
+                } else {
+                    // Provider cannot rename: bytes are complete
+                    // and hash-verified, keep the temp-named file
+                    // as the downloaded book instead of losing it.
+                    result.note = appendNote(result.note,
+                            "《" + r.title + "》本地同步目錄不支援改名，"
+                            + "下載檔保留暫存檔名，仍可閱讀");
+                    clearPendingCleanup(created);
                 }
                 Downloaded d = new Downloaded();
                 d.uri = created.toString();
@@ -3263,11 +4980,17 @@ public class SyncManager {
                 // same bad file again. Let the caller mark it.
                 throw e;
             } catch (Exception e) {
+                if (operationCancelled()) throw e;
                 if (created != null) {
                     try {
-                        DocumentsContract.deleteDocument(
-                                ctx.getContentResolver(), created);
-                    } catch (Exception ignored) {}
+                        if (deleteDocumentCancellable(created,
+                                "清理下載失敗的本地暫存檔《"
+                                        + r.title + "》…"))
+                            clearPendingCleanup(created);
+                    } catch (Exception cleanup) {
+                        if (operationCancelled()) throw cleanup;
+                        // Pending marker stays for next sync.
+                    }
                 }
                 result.note = appendNote(result.note,
                         "本地同步目錄無法存取（" + e.getMessage()
@@ -3281,12 +5004,25 @@ public class SyncManager {
         // no-overwrite rule as the picked sync directory.
         File dir = new File(ctx.getFilesDir(), BOOKS_DIR);
         if (!dir.exists()) dir.mkdirs();
+        // Clean stale internal download temps from an interrupted
+        // earlier download (never final book names).
+        beginStep("清理軟體內未完成的下載暫存檔…");
+        File[] stale = dir.listFiles();
+        if (stale != null) {
+            for (File f : stale) {
+                checkpoint();
+                if (f.isFile() && (isTempTransferName(f.getName())
+                        || f.getName().contains(".tmp-")))
+                    f.delete();
+            }
+        }
         String desiredName = !r.hash.isEmpty()
                 ? r.hash + "." + r.format : r.cloudFile;
         Map<String, String> existingHashes = new HashMap<>();
         File[] files = dir.listFiles();
         if (files != null) {
             for (File f : files) {
+                checkpoint();
                 if (!f.isFile()) continue;
                 String name = f.getName();
                 boolean candidate = name.equals(desiredName)
@@ -3297,9 +5033,11 @@ public class SyncManager {
                     existingHashes.put(name, null);
                     continue;
                 }
+                beginStep("檢查軟體內既有檔案「" + name + "」…");
                 try (InputStream is = new FileInputStream(f)) {
-                    existingHashes.put(name, SyncCore.sha256Hex(is));
+                    existingHashes.put(name, hashStream(is));
                 } catch (Exception unreadable) {
+                    if (operationCancelled()) throw unreadable;
                     existingHashes.put(name, null);
                 }
             }
@@ -3313,19 +5051,27 @@ public class SyncManager {
             d.hash = existingHashes.get(choice.name);
             return d;
         }
-        File tmp = new File(dir, choice.name + ".tmp-"
-                + System.nanoTime());
+        File tmp = new File(dir, tempTransferName(choice.name,
+                TEMP_MARKER_DOWNLOADING));
+        registerPendingCleanup(Uri.fromFile(tmp));
         MessageDigest md = MessageDigest.getInstance("SHA-256");
+        beginStep("開啟雲端書檔《" + r.title + "》…");
         try (InputStream is = openIn(cloud.uri);
              OutputStream os = new FileOutputStream(tmp)) {
             copyStream(is, os, r.size, md, progress, pctFrom, pctTo, label);
         } catch (Exception e) {
-            tmp.delete();
+            if (!operationCancelled()) {
+                tmp.delete();
+                clearPendingCleanup(Uri.fromFile(tmp));
+            }
+            // On cancel/timeout the pending marker stays and the
+            // next sync/download cleans the partial temp file.
             throw e;
         }
         String downloadedHash = hexOf(md.digest());
         if (!r.hash.isEmpty() && !r.hash.equals(downloadedHash)) {
             tmp.delete();
+            clearPendingCleanup(Uri.fromFile(tmp));
             throw new HashMismatchException();
         }
         if (dest.exists()) {
@@ -3336,10 +5082,16 @@ public class SyncManager {
                     desiredName, r.title, r.hash, r.format, existingHashes);
             dest = new File(dir, choice.name);
         }
+        beginStep("完成本地下載《" + r.title + "》…");
+        checkpoint();
         if (!tmp.renameTo(dest)) {
             tmp.delete();
+            clearPendingCleanup(Uri.fromFile(tmp));
             throw new IOException("無法存入軟體內");
         }
+        clearPendingCleanup(Uri.fromFile(tmp));
+        checkpoint();
+        heartbeat();
         Downloaded d = new Downloaded();
         d.uri = Uri.fromFile(dest).toString();
         d.hash = downloadedHash;

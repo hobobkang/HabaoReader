@@ -40,6 +40,8 @@ public class ReadingStats {
         public String title = "";
         public String format = "";
         public String shelf = "";
+        public String sourceFolder = "";
+        public boolean comicFolder = false;
         public long size = 0;
         public long seconds = 0;
 
@@ -55,7 +57,9 @@ public class ReadingStats {
             Entry e = new Entry();
             e.device = device; e.date = date; e.hash = hash;
             e.legacyId = legacyId; e.title = title;
-            e.format = format; e.shelf = shelf; e.size = size;
+            e.format = format; e.shelf = shelf;
+            e.sourceFolder = sourceFolder;
+            e.comicFolder = comicFolder; e.size = size;
             e.seconds = seconds;
             return e;
         }
@@ -75,8 +79,21 @@ public class ReadingStats {
                     || e.date.isEmpty() || e.seconds <= 0)
                 continue;
             Entry cur = byKey.get(e.key());
-            if (cur == null || e.seconds > cur.seconds)
-                byKey.put(e.key(), e.copy());
+            if (cur == null || e.seconds > cur.seconds) {
+                Entry kept = e.copy();
+                if (cur != null) {
+                    kept.comicFolder |= cur.comicFolder;
+                    if (kept.sourceFolder.isEmpty())
+                        kept.sourceFolder = cur.sourceFolder;
+                    if (kept.title.isEmpty()) kept.title = cur.title;
+                }
+                byKey.put(e.key(), kept);
+            } else {
+                cur.comicFolder |= e.comicFolder;
+                if (cur.sourceFolder.isEmpty())
+                    cur.sourceFolder = e.sourceFolder;
+                if (cur.title.isEmpty()) cur.title = e.title;
+            }
         }
         List<Entry> out = new ArrayList<>(byKey.values());
         out.sort((a, b) -> {
@@ -90,7 +107,20 @@ public class ReadingStats {
     public static List<Entry> addSeconds(List<Entry> in,
             String device, String date, String hash,
             String legacyId, String title, String format,
-            String shelf, long size, long add) {
+            String shelf, boolean comicFolder, long size,
+            long add) {
+        return addSeconds(in, device, date, hash, legacyId,
+                title, format, shelf, "", comicFolder, size, add);
+    }
+
+    /** As above, also recording the book's source folder so
+     *  an episode-only title (Vol.04 / 第04卷) can later be
+     *  shown with its series name on every device. */
+    public static List<Entry> addSeconds(List<Entry> in,
+            String device, String date, String hash,
+            String legacyId, String title, String format,
+            String shelf, String sourceFolder,
+            boolean comicFolder, long size, long add) {
         List<Entry> list = merge(in);
         if (add <= 0) return list;
         Entry probe = new Entry();
@@ -100,13 +130,21 @@ public class ReadingStats {
         for (Entry e : list) {
             if (e.key().equals(probe.key())) {
                 e.seconds += add;
-                if (e.title.isEmpty()) e.title = title;
+                e.comicFolder |= comicFolder;
+                if (e.title.isEmpty() && title != null)
+                    e.title = title;
+                if (sourceFolder != null
+                        && !sourceFolder.trim().isEmpty())
+                    e.sourceFolder = sourceFolder.trim();
                 return merge(list);
             }
         }
         probe.title = title == null ? "" : title;
         probe.format = format == null ? "" : format;
         probe.shelf = shelf == null ? "" : shelf;
+        probe.sourceFolder = sourceFolder == null ? ""
+                : sourceFolder.trim();
+        probe.comicFolder = comicFolder;
         probe.size = size;
         probe.seconds = add;
         list.add(probe);
@@ -115,7 +153,8 @@ public class ReadingStats {
 
     public static boolean isComic(Entry e) {
         return e != null && BookFormats.SHELF_COMIC.equals(
-                BookFormats.shelfOf(e.format, e.shelf));
+                BookFormats.shelfOf(e.format, e.shelf,
+                        e.comicFolder));
     }
 
     /** Shelf filter: "" all, "book", "comic" (effective shelf,
@@ -126,7 +165,7 @@ public class ReadingStats {
         List<Entry> out = new ArrayList<>();
         for (Entry e : list)
             if (shelf.equals(BookFormats.shelfOf(
-                    e.format, e.shelf)))
+                    e.format, e.shelf, e.comicFolder)))
                 out.add(e);
         return out;
     }
@@ -215,12 +254,62 @@ public class ReadingStats {
                 byBook.put(e.bookKey(), cur);
             } else {
                 cur.seconds += e.seconds;
+                cur.comicFolder |= e.comicFolder;
                 if (cur.title.isEmpty()) cur.title = e.title;
+                if (cur.sourceFolder.isEmpty())
+                    cur.sourceFolder = e.sourceFolder;
             }
         }
         List<Entry> out = new ArrayList<>(byBook.values());
         out.sort((a, b) -> Long.compare(b.seconds, a.seconds));
         return out;
+    }
+
+    /**
+     * Complete, identifiable name for the per-book list
+     * (Kang: 「Vol.04」 alone means nothing). Comic-shelf
+     * entries take their series folder as a prefix whenever
+     * the title does not already carry it; book-shelf
+     * entries get the prefix when the title is only an
+     * episode/volume marker or otherwise needs its series
+     * folder to be recognisable. Standalone book titles are
+     * shown as-is, so a category folder never pollutes them.
+     */
+    public static String displayTitle(Entry e) {
+        if (e == null) return "未命名書籍";
+        String title = e.title == null ? "" : e.title.trim();
+        String folder = ComicSeries.usableFolderName(
+                e.sourceFolder);
+        if (title.isEmpty())
+            return folder.isEmpty() ? "未命名書籍" : folder;
+        if (folder.isEmpty() || title.contains(folder))
+            return title;
+        String base = ComicSeries.baseName(title);
+        // Folder is just an edition of the named series
+        // (進擊的巨人完全版 vs 進擊的巨人 第01集): no prefix.
+        if (!base.isEmpty() && (folder.startsWith(base)
+                || base.startsWith(folder)))
+            return title;
+        if (isComic(e) || needsSeriesContext(title))
+            return folder + " " + title;
+        return title;
+    }
+
+    /** Titles that cannot stand alone: episode-only markers,
+     *  episode-led titles, and generic volume words. */
+    static boolean needsSeriesContext(String title) {
+        String t = title.trim();
+        if (ComicSeries.baseName(t).isEmpty()) return true;
+        if (ComicSeries.episodeOf(t) >= 0) return true;
+        String lower = t.toLowerCase(Locale.ROOT);
+        if (lower.matches("^(vol(ume)?\\.?|ep(isode)?\\.?|"
+                + "chapter|ch\\.?|part|book)\\s*\\d+.*"))
+            return true;
+        if (t.matches("^第\\s*[0-9一二三四五六七八九十百]+"
+                + "\\s*[集卷話回冊册期章部].*"))
+            return true;
+        return t.matches("^(上|中|下|全|完結|最終)?"
+                + "(冊|卷|集|話|回|期|章)(上|中|下)?$");
     }
 
     // ---------- month / quarter / year periods ----------

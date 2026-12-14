@@ -31,6 +31,11 @@ public class TextBookParser {
     }
 
     public static Result parse(String format, InputStream in) throws Exception {
+        // MOBI/AZW3 can be hundreds of MB (comics): never readAll,
+        // go through the streaming channel reader (v1.29 OOM fix).
+        if (("mobi".equals(format) || "azw".equals(format)
+                || "azw3".equals(format)) && in instanceof FileInputStream)
+            return MobiBook.parseText(((FileInputStream) in).getChannel());
         byte[] data = readAll(in);
         switch (format) {
             case "txt": return parseTxt(data);
@@ -147,7 +152,7 @@ public class TextBookParser {
         return score;
     }
 
-    private static String normalizeParagraphs(String text) {
+    static String normalizeParagraphs(String text) {
         String s = text.replace("\r\n", "\n").replace('\r', '\n');
         String[] lines = s.split("\n", -1);
         StringBuilder out = new StringBuilder();
@@ -528,123 +533,9 @@ public class TextBookParser {
     // ---------- MOBI / AZW3 ----------
 
     private static Result parseMobi(byte[] data) throws Exception {
-        if (data.length < 78)
-            throw new UnsupportedBookException("不是有效的 MOBI 檔案（檔案太小）");
-        String type = new String(data, 60, 8, StandardCharsets.ISO_8859_1);
-        if (!type.startsWith("BOOKMOBI") && !type.startsWith("TEXtREAd")
-                && !type.contains("MOBI")) {
-            // Some AZW3 files still carry BOOKMOBI; anything else is not MOBI.
-            throw new UnsupportedBookException(
-                    "不是有效的 MOBI/AZW3 檔案（缺少 BOOKMOBI 標記）");
-        }
-        int recordCount = u16(data, 76);
-        if (recordCount <= 0 || 78 + recordCount * 8 > data.length)
-            throw new UnsupportedBookException("MOBI 檔案結構損壞");
-        int[] offsets = new int[recordCount + 1];
-        for (int i = 0; i < recordCount; i++)
-            offsets[i] = (int) u32(data, 78 + i * 8);
-        offsets[recordCount] = data.length;
-
-        byte[] rec0 = slice(data, offsets[0], offsets[1]);
-        if (rec0.length < 16)
-            throw new UnsupportedBookException("MOBI 檔案結構損壞");
-        int compression = u16(rec0, 0);
-        int textRecordCount = u16(rec0, 8);
-        int encryption = u16(rec0, 12);
-        if (encryption != 0)
-            throw new UnsupportedBookException(
-                    "這本 MOBI/AZW3 有 DRM 加密，無法開啟。\n\n"
-                    + "請改用無加密的 EPUB/PDF 版本。");
-        if (compression == 17480)
-            throw new UnsupportedBookException(
-                    "此 MOBI 使用 HUFF/CDIC 壓縮，目前尚未支援，無法開啟。\n\n"
-                    + "請先用 Calibre 轉成 EPUB 或無壓縮/PalmDOC 壓縮的 MOBI 再開啟。");
-        if (compression != 1 && compression != 2)
-            throw new UnsupportedBookException(
-                    "此 MOBI 壓縮格式（" + compression + "）尚未支援");
-
-        // MOBI header fields (offsets relative to record 0).
-        int encoding = 1252;
-        int firstImageIndex = -1;
-        int extraDataFlags = 0;
-        String title = "";
-        if (rec0.length >= 20 && "MOBI".equals(
-                new String(rec0, 16, 4, StandardCharsets.ISO_8859_1))) {
-            int headerLen = (int) u32(rec0, 20);
-            if (rec0.length >= 32) encoding = (int) u32(rec0, 28);
-            if (rec0.length >= 0x70) firstImageIndex = (int) u32(rec0, 0x6C);
-            if (headerLen >= 0xE4 && rec0.length >= 0xF4)
-                extraDataFlags = u16(rec0, 0xF2);
-            if (rec0.length >= 0x5C) {
-                int nameOff = (int) u32(rec0, 0x54);
-                int nameLen = (int) u32(rec0, 0x58);
-                if (nameOff > 0 && nameLen > 0
-                        && nameOff + nameLen <= rec0.length) {
-                    title = new String(rec0, nameOff, nameLen,
-                            encoding == 65001 ? StandardCharsets.UTF_8
-                                    : Charset.forName("windows-1252")).trim();
-                }
-            }
-        }
-        Charset textCharset = encoding == 65001
-                ? StandardCharsets.UTF_8 : Charset.forName("windows-1252");
-
-        // Decompress text records 1..textRecordCount.
-        ByteArrayOutputStream htmlBytes = new ByteArrayOutputStream();
-        int lastText = Math.min(textRecordCount, recordCount - 1);
-        for (int i = 1; i <= lastText; i++) {
-            byte[] rec = slice(data, offsets[i], offsets[i + 1]);
-            rec = stripMobiExtraData(rec, extraDataFlags);
-            byte[] plain = compression == 1 ? rec : palmdocDecompress(rec);
-            htmlBytes.write(plain);
-        }
-        String html = new String(htmlBytes.toByteArray(), textCharset);
-        if (html.trim().isEmpty())
-            throw new UnsupportedBookException("MOBI 解析不到文字內容");
-
-        Result r = new Result();
-        r.title = title;
-        // Images: records from firstImageIndex that look like images.
-        // HTML references them with recindex="00001" (1-based).
-        if (firstImageIndex > 0 && firstImageIndex < recordCount) {
-            for (int i = firstImageIndex; i < recordCount; i++) {
-                byte[] rec = slice(data, offsets[i], offsets[i + 1]);
-                if (looksLikeImage(rec)) {
-                    int idx = i - firstImageIndex + 1;
-                    r.images.put("mobi-" + idx, rec);
-                }
-            }
-        }
-        // Turn <img recindex="n"> into our marker before tag stripping.
-        Matcher im = Pattern.compile(
-                "(?i)<img[^>]*recindex\\s*=\\s*\"?0*(\\d+)\"?[^>]*>")
-                .matcher(html);
-        StringBuffer buf = new StringBuffer();
-        while (im.find()) {
-            String id = "mobi-" + Integer.parseInt(im.group(1));
-            String replacement = r.images.containsKey(id)
-                    ? "\n[[IMG:" + id + "]]\n" : "\n[圖片]\n";
-            im.appendReplacement(buf, Matcher.quoteReplacement(replacement));
-        }
-        im.appendTail(buf);
-        String text = EpubParser.htmlToText(buf.toString());
-        StringBuilder sb = new StringBuilder();
-        if (!title.isEmpty()) sb.append(title).append("\n\n");
-        sb.append(text);
-        r.text = normalizeParagraphs(sb.toString());
-        if (r.text.trim().isEmpty())
-            throw new UnsupportedBookException("MOBI 解析不到文字內容");
-        return r;
-    }
-
-    private static boolean looksLikeImage(byte[] b) {
-        if (b.length < 4) return false;
-        if ((b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8) return true; // JPEG
-        if ((b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N') return true;
-        if (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return true;
-        if (b[0] == 'B' && b[1] == 'M') return true; // BMP
-        return b.length > 12 && b[0] == 'R' && b[1] == 'I'
-                && b[8] == 'W' && b[9] == 'E'; // WebP
+        // Byte-array path (tests / small files); the real book path
+        // streams through MobiBook with a FileChannel.
+        return MobiBook.parseText(MobiBook.bytesAccess(data));
     }
 
     /** Remove MOBI trailing extra-data entries from a text record. */
@@ -679,36 +570,7 @@ public class TextBookParser {
 
     /** PalmDOC LZ77 decompression. */
     static byte[] palmdocDecompress(byte[] in) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(in.length * 2);
-        int i = 0;
-        while (i < in.length) {
-            int c = in[i++] & 0xFF;
-            if (c == 0) {
-                out.write(0);
-            } else if (c >= 1 && c <= 8) {
-                for (int j = 0; j < c && i < in.length; j++)
-                    out.write(in[i++]);
-            } else if (c <= 0x7F) {
-                out.write(c);
-            } else if (c <= 0xBF) {
-                if (i >= in.length) break;
-                int c2 = in[i++] & 0xFF;
-                int distance = ((c << 8) | c2) >> 3 & 0x7FF;
-                int length = (c2 & 0x07) + 3;
-                if (distance == 0) continue;
-                // Copy from already-output bytes; may overlap itself.
-                for (int j = 0; j < length; j++) {
-                    byte[] cur = out.toByteArray();
-                    int idx = cur.length - distance;
-                    if (idx < 0 || idx >= cur.length) break;
-                    out.write(cur[idx]);
-                }
-            } else {
-                out.write(' ');
-                out.write(c ^ 0x80);
-            }
-        }
-        return out.toByteArray();
+        return MobiBook.palmdocDecompress(in);
     }
 
     // ---------- helpers ----------

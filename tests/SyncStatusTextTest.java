@@ -49,6 +49,39 @@ public class SyncStatusTextTest {
                 .equals("同步中…（寫回雲端…）"), "stage passthrough");
         check(SyncStatusText.summary("尚未同步", "Haboo-1", null)
                 .contains("尚未同步"), "not synced");
+
+        // Cancel / timeout / busy must never summarise as 同步完成.
+        String cancelled = SyncStatusText.summary(
+                "同步已取消：停在「列舉雲端同步資料夾…」。"
+                + "本機進度已保存，未完成的同步下次按「立即同步」會再試",
+                "Haboo-1", "12/14 19:00");
+        check(cancelled.contains("同步已取消")
+                && cancelled.contains("列舉雲端同步資料夾")
+                && !cancelled.contains("同步完成"),
+                "cancelled summary: " + cancelled);
+        String timeout = SyncStatusText.summary(
+                "同步失敗：逾時，卡在「列舉雲端 books/ 資料夾…」，"
+                + "已等待 60 秒沒有進展，已停止等待。"
+                + "本機進度已保存，未完成的同步下次按「立即同步」會再試",
+                "Haboo-1", "12/14 19:01");
+        check(timeout.contains("同步失敗") && timeout.contains("逾時")
+                && timeout.contains("books/")
+                && !timeout.contains("同步完成"),
+                "timeout summary: " + timeout);
+        String busy = SyncStatusText.feedbackSummary(
+                "同步失敗：上一個同步尚未結束，卡在「上傳書籍 1/2《範例》…」"
+                + "（已等待 70 秒），本次未開始。請稍後再按「立即同步」重試");
+        check(busy.contains("尚未結束") && !busy.contains("同步完成"),
+                "busy feedback: " + busy);
+        check(SyncStatusText.feedbackSummary(
+                "下載中…（下載書籍 1/1《範例》）")
+                .startsWith("下載中"), "download stage passthrough");
+        check(SyncStatusText.feedbackSummary(
+                "正在取消同步…（列舉雲端同步資料夾…）")
+                .startsWith("正在取消同步"), "cancelling passthrough");
+        check(SyncStatusText.feedbackSummary("下載失敗（點該書看原因）")
+                .equals("下載失敗（點該書看原因）"),
+                "download failure passthrough");
         System.out.println("SyncStatusTextTest OK (" + checks + " checks)");
     }
 }

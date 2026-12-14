@@ -32,6 +32,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.*;
 import java.io.*;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.*;
@@ -180,9 +181,11 @@ public class MainActivity extends Activity {
     // one state, so the progress bar / result text survive UI rebuilds
     // (e.g. the library list refreshing after a sync).
     private final List<Button> manualSyncButtons = new ArrayList<>();
+    private final List<Button> cancelSyncButtons = new ArrayList<>();
     private final List<ProgressBar> syncProgressBars = new ArrayList<>();
     private final List<TextView> syncFeedbackViews = new ArrayList<>();
     private boolean manualSyncRunning = false;
+    private SyncManager.Result lastSyncResult = null;
     private long manualSyncStartedAt = 0;
     private long manualSyncLastStageAt = 0;
     private int manualSyncGeneration = 0;
@@ -190,6 +193,26 @@ public class MainActivity extends Activity {
     private int syncFeedbackPercent = 0;
     private final android.os.Handler syncWatchdogHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
+    // One visible sync operation at a time (opening / auto /
+    // manual / single-book download share feedback + 取消同步).
+    // A full-sync request arriving mid-operation queues ONE
+    // follow-up sync plus its after-callbacks instead of being
+    // dropped; if the current operation is cancelled/times out
+    // the queued sync does not start (that would defeat the
+    // cancel), but its after-callbacks still run.
+    private interface SyncStarter {
+        SyncManager.Result run(SyncManager.SyncHandle handle,
+                               SyncManager.ProgressListener progress);
+    }
+    private interface SyncTerminal {
+        void onDone(SyncManager.Result result);
+    }
+    private SyncManager.SyncHandle currentSyncHandle = null;
+    private String currentSyncKind = "同步";
+    private SyncTerminal currentSyncTerminal = null;
+    private boolean pendingSyncQueued = false;
+    private final List<Runnable> pendingSyncAfters = new ArrayList<>();
+    private static final long FEEDBACK_CLEAR_MS = 8000L;
 
     // Reader state
     private BookStore.Book currentBook;
@@ -277,6 +300,7 @@ public class MainActivity extends Activity {
     private int scanGeneration = 0;
     private boolean scanPromptShown = false;
     private long scanStartedAt = 0;
+    private long scanLastActivityAt = 0;
     private int scanFound = 0;
     private int scanProcessed = 0;
     private int scanChanged = 0;
@@ -312,6 +336,10 @@ public class MainActivity extends Activity {
     private Bitmap comicNextBitmap;
     private int comicNextPage = -1;
     private boolean loading = false;
+    // v1.29: image-dominant MOBI/AZW3/EPUB (comic) detected at
+    // open; read page by page in the comic reader, not as
+    // reflow text (whole-book text parse OOMs on image books).
+    private boolean imageBookComic = false;
     // v1.12: true only after the user actually turns/jumps a page in
     // this reading session. Opening/restoring/repaginating/closing
     // must never stamp a fresh updatedAt or overwrite a newer stored
@@ -401,6 +429,7 @@ public class MainActivity extends Activity {
         settings = getSharedPreferences("settings", MODE_PRIVATE);
         store = new BookStore(this);
         sync = new SyncManager(this, store);
+        purgeSystemLogBooks();
         frontLight = new FrontLightController(this);
 
         float widthDp = getResources().getDisplayMetrics().widthPixels
@@ -1046,7 +1075,9 @@ public class MainActivity extends Activity {
                 store.loadStats(), sync.getDeviceId(), date,
                 currentBook.hash, currentBook.legacyId,
                 currentBook.title, currentBook.format,
-                currentBook.shelf, currentBook.size, whole));
+                currentBook.shelf, currentBook.sourceFolder,
+                currentBook.comicFolder, currentBook.size,
+                whole));
     }
 
     private int statsShelfTab = 0;   // 0 all 1 book 2 comic
@@ -1105,7 +1136,7 @@ public class MainActivity extends Activity {
             int finished = 0;
             for (BookStore.Book b : store.load()) {
                 if (!shelf.isEmpty() && !shelf.equals(
-                        BookFormats.shelfOf(b.format, b.shelf)))
+                        BookFormats.shelfOf(b.format, b.shelf, b.comicFolder)))
                     continue;
                 if (b.percent() >= 0.995) finished++;
             }
@@ -1193,7 +1224,7 @@ public class MainActivity extends Activity {
                         + "　" + p.books + " 本　" + p.days + " 天",
                         15));
             }
-            // Per-book totals (top 15)
+            // Per-book totals (top 10, Kang)
             TextView perBookTitle = label("每本閱讀時間", 15);
             perBookTitle.setPadding(0, dp(12), 0, dp(4));
             root.addView(perBookTitle);
@@ -1202,9 +1233,40 @@ public class MainActivity extends Activity {
             if (perBook.isEmpty())
                 root.addView(label("尚無紀錄，開始閱讀後自動計時"
                         + "（5 分鐘沒翻頁自動暫停）", 14));
-            for (int i = 0; i < Math.min(15, perBook.size()); i++) {
-                ReadingStats.Entry e = perBook.get(i);
-                root.addView(label(e.title + "　"
+            // Complete names (Kang): old stats entries only
+            // stored the bare title (「Vol.04」), so resolve
+            // each entry against the current library by
+            // hash/legacyId and borrow its series folder
+            // (and fuller title) before displaying. New
+            // entries carry sourceFolder themselves, which
+            // also covers books no longer in the library
+            // and other devices' entries.
+            java.util.Map<String, BookStore.Book> byHash =
+                    new java.util.HashMap<>();
+            java.util.Map<String, BookStore.Book> byLegacy =
+                    new java.util.HashMap<>();
+            for (BookStore.Book b : store.load()) {
+                if (!b.hash.isEmpty()) byHash.put(b.hash, b);
+                if (!b.legacyId.isEmpty())
+                    byLegacy.put(b.legacyId, b);
+            }
+            for (int i = 0; i < Math.min(10, perBook.size()); i++) {
+                ReadingStats.Entry e = perBook.get(i).copy();
+                BookStore.Book b = !e.hash.isEmpty()
+                        ? byHash.get(e.hash) : null;
+                if (b == null && !e.legacyId.isEmpty())
+                    b = byLegacy.get(e.legacyId);
+                if (b != null) {
+                    if (e.sourceFolder.isEmpty())
+                        e.sourceFolder = b.sourceFolder;
+                    if (b.title.length() > e.title.length())
+                        e.title = b.title;
+                    if (e.format.isEmpty()) e.format = b.format;
+                    if (e.shelf.isEmpty()) e.shelf = b.shelf;
+                    e.comicFolder |= b.comicFolder;
+                }
+                root.addView(label(
+                        ReadingStats.displayTitle(e) + "　"
                         + ReadingStats.formatDuration(e.seconds),
                         14));
             }
@@ -1308,6 +1370,30 @@ public class MainActivity extends Activity {
     }
 
     // ---------- library ----------
+    /** Clean up system error logs (errpro_*.txt, crash-log...)
+     *  imported as books before the scan exclusion existed:
+     *  remove the record and tombstone it so the next sync
+     *  deletes the cloud copy and other devices drop it too.
+     *  The physical file in the original library is untouched. */
+    private void purgeSystemLogBooks() {
+        try {
+            List<BookStore.Book> list = store.load();
+            List<SyncCore.Tombstone> tombs = new ArrayList<>();
+            long now = System.currentTimeMillis();
+            list.removeIf(b -> {
+                if (!SyncCore.isSystemLogRecord(b.toRecord()))
+                    return false;
+                tombs.add(SyncCore.Tombstone.fromRecord(
+                        b.toRecord(), now));
+                return true;
+            });
+            if (!tombs.isEmpty()) {
+                store.addTombstones(tombs);
+                store.save(list);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void showLibrary() {
         inReader = false;
         inSettingsPage = false;
@@ -1324,6 +1410,7 @@ public class MainActivity extends Activity {
         cloudButtons.clear();
         cloudButtonNames.clear();
         manualSyncButtons.clear();
+        cancelSyncButtons.clear();
         syncProgressBars.clear();
         syncFeedbackViews.clear();
         scanFeedbackViews.clear();
@@ -1447,7 +1534,7 @@ public class MainActivity extends Activity {
         int bookCount = 0, comicCount = 0;
         for (BookStore.Book b : allBooks) {
             if (BookFormats.SHELF_COMIC.equals(
-                    BookFormats.shelfOf(b.format, b.shelf)))
+                    BookFormats.shelfOf(b.format, b.shelf, b.comicFolder)))
                 comicCount++;
             else bookCount++;
         }
@@ -1457,6 +1544,9 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 3; i++) {
             final int shelfIdx = i;
             Button sb = bigButton(shelfNames[i]);
+            // 書籍 139 must stay one line on phone widths
+            // (emoji + label + count wrapped before).
+            fitSingleLine(sb, 16);
             boolean selected = libraryShelf == i;
             sb.setBackgroundColor(selected ? Color.BLACK : Color.WHITE);
             sb.setTextColor(selected ? Color.WHITE : Color.BLACK);
@@ -1574,7 +1664,7 @@ public class MainActivity extends Activity {
         }
         List<BookStore.Book> books = new ArrayList<>();
         for (BookStore.Book b : allBooks) {
-            String shelf = BookFormats.shelfOf(b.format, b.shelf);
+            String shelf = BookFormats.shelfOf(b.format, b.shelf, b.comicFolder);
             if ((libraryShelf == 0
                     || (libraryShelf == 1
                     && BookFormats.SHELF_BOOK.equals(shelf))
@@ -1823,8 +1913,7 @@ public class MainActivity extends Activity {
 
     private void openLibraryBook(BookStore.Book b) {
         if (b.uri.isEmpty()) {
-            toast("開始同步，下載這本書…");
-            runSyncUser();
+            downloadUndownloadedBook(b);
             return;
         }
         if (openCheckRunning) return;
@@ -1866,6 +1955,106 @@ public class MainActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+
+    /** Tap on a 未下載 (cloud-only) book = explicit download
+     *  intent for THIS book. Comic-shelf books under
+     *  漫畫完全不同步 are never downloaded by a normal sync, so
+     *  say so and offer a one-book download instead of running
+     *  a sync that reports 同步完成 while nothing arrives
+     *  (Kang: MOBI in the book shelf stayed 未下載 — that one
+     *  was not a comic misjudgement, MOBI defaults to the book
+     *  shelf; the silent causes are a cloud record without a
+     *  book file or a proven-bad cloud file skipped by sync).
+     *  After syncing, verify this book really landed; if not,
+     *  show the specific reason, never plain success. */
+    private void downloadUndownloadedBook(BookStore.Book b) {
+        if (sync.getFolderUri() == null) {
+            runSyncUser();
+            return;
+        }
+        if (sync.isComicNoSync()
+                && SyncCore.isComicShelf(b.toRecord())) {
+            new AlertDialog.Builder(this)
+                    .setTitle("尚未下載")
+                    .setMessage("《" + b.title + "》在漫畫櫃，"
+                            + "而「漫畫完全不同步」開啟中，"
+                            + "一般同步不會下載它。\n\n"
+                            + "可以只下載這一本（不影響其他漫畫，"
+                            + "也不會把進度寫回雲端）。")
+                    .setPositiveButton("單本下載",
+                            (d, w) -> downloadSingleExplicit(b, false))
+                    .setNegativeButton("稍後", null)
+                    .show();
+            return;
+        }
+        toast("開始同步，下載這本書…");
+        runManualSync(() -> {
+            refreshLibraryOrSettings();
+            BookStore.Book stored = findStoredBook(b);
+            if (stored != null && !stored.uri.isEmpty()) {
+                openLibraryBook(stored);
+            } else {
+                showDownloadFailure(b, lastSyncResult);
+            }
+        });
+    }
+
+    private BookStore.Book findStoredBook(BookStore.Book b) {
+        for (BookStore.Book x : store.load())
+            if (SyncCore.sameBook(x.toRecord(), b.toRecord()))
+                return x;
+        return null;
+    }
+
+    /** 明說未下載原因；雲端檔損壞時提供強制重新下載。 */
+    private void showDownloadFailure(BookStore.Book b,
+                                     SyncManager.Result result) {
+        String reason = null;
+        if (result != null)
+            for (String f : result.downloadFailures)
+                if (f.startsWith("《" + b.title + "》")) {
+                    reason = f;
+                    break;
+                }
+        if (reason == null)
+            reason = "《" + b.title + "》同步後仍未下載，"
+                    + "原因未明（詳情見設定同步區），請再試一次";
+        AlertDialog.Builder dlg = new AlertDialog.Builder(this)
+                .setTitle("尚未下載")
+                .setMessage(reason)
+                .setNegativeButton("知道了", null);
+        if (reason.contains("雲端檔損壞"))
+            dlg.setPositiveButton("強制重新下載",
+                    (d, w) -> downloadSingleExplicit(b, true));
+        dlg.show();
+    }
+
+    private void downloadSingleExplicit(BookStore.Book b, boolean force) {
+        if (manualSyncRunning) {
+            SyncOperation.Info info = currentSyncHandle == null
+                    ? null : currentSyncHandle.info();
+            toast("同步仍在進行（"
+                    + (info == null ? "處理中" : info.step)
+                    + "），請等它結束或按「取消同步」後再下載這本書");
+            return;
+        }
+        startSyncOperation("單本下載",
+                (handle, progress) -> sync.downloadSingleBook(
+                        handle, b, force, progress),
+                result -> {
+                    refreshLibraryOrSettings();
+                    BookStore.Book stored = findStoredBook(b);
+                    if (result.ok && stored != null
+                            && !stored.uri.isEmpty()) {
+                        openLibraryBook(stored);
+                    } else if (!result.ok && !result.cancelled) {
+                        // User cancel: no failure dialog. Timeout /
+                        // busy / corrupt: show the exact reason.
+                        showDownloadFailure(b, result);
+                    }
+                });
     }
 
     // ---------- library multi-select (Kang) ----------
@@ -2041,7 +2230,7 @@ public class MainActivity extends Activity {
         boolean anyComic = false, anyBook = false;
         for (BookStore.Book b : selected) {
             if (BookFormats.SHELF_COMIC.equals(
-                    BookFormats.shelfOf(b.format, b.shelf)))
+                    BookFormats.shelfOf(b.format, b.shelf, b.comicFolder)))
                 anyComic = true;
             else anyBook = true;
         }
@@ -2262,7 +2451,10 @@ public class MainActivity extends Activity {
     private Bitmap coverBitmap(BookStore.Book b, String key) {
         try {
             File cache = new File(coverCacheDir(), key + ".jpg");
-            File none = new File(coverCacheDir(), key + ".none");
+            // ".none-v2": the old marker was also written when
+            // extraction OOM-failed on image EPUBs, poisoning
+            // real covers forever (Kang 龍狼傳 text cover).
+            File none = new File(coverCacheDir(), key + ".none-v2");
             if (cache.isFile()) {
                 Bitmap bmp = decodeSampled(cache, 240);
                 if (bmp != null) return bmp;
@@ -2274,6 +2466,19 @@ public class MainActivity extends Activity {
                 rendered = renderPdfCover(b);
             } else if (BookFormats.isComic(b.format)) {
                 bytes = comicCoverBytes(b);
+            } else if (isMobiFormat(b.format)) {
+                // Comic MOBIs can be hundreds of MB; read only the
+                // cover record (v1.29 OOM fix).
+                try (ParcelFileDescriptor fd = openBookFd(b.uri)) {
+                    bytes = MobiBook.coverBytes(bookChannel(fd));
+                }
+            } else if ("epub".equals(b.format)) {
+                // Image EPUBs likewise: read only the cover entry
+                // via the ZIP directory, never the whole book
+                // (Kang 龍狼傳 cover stuck on 載入中).
+                try (ParcelFileDescriptor fd = openBookFd(b.uri)) {
+                    bytes = EpubBook.coverBytes(bookChannel(fd));
+                }
             } else {
                 try (InputStream is = openBookStream(b.uri)) {
                     bytes = CoverExtractor.extract(b.format, is);
@@ -2476,6 +2681,7 @@ public class MainActivity extends Activity {
         cloudButtons.clear();
         cloudButtonNames.clear();
         manualSyncButtons.clear();
+        cancelSyncButtons.clear();
         syncProgressBars.clear();
         syncFeedbackViews.clear();
         scanFeedbackViews.clear();
@@ -2499,7 +2705,12 @@ public class MainActivity extends Activity {
     /** One-line sync status for the library home (v1.10). Full
      *  diagnostics live in the settings page sync section. */
     private String compactSyncStatus() {
-        if (manualSyncRunning) return "同步中…（點此看詳情）";
+        if (manualSyncRunning) {
+            SyncOperation.Info info = currentSyncHandle == null
+                    ? null : currentSyncHandle.info();
+            if (info == null) return "同步中…（點此看詳情）";
+            return syncRunningText(info) + "（點此看詳情）";
+        }
         if (sync.getFolderUri() == null)
             return "尚未設定雲端同步（點此或「設定」去設定）";
         String status = sync.getLastStatus();
@@ -2513,6 +2724,8 @@ public class MainActivity extends Activity {
         long last = sync.getLastSyncTime();
         String when = last > 0 ? new SimpleDateFormat("MM/dd HH:mm",
                 Locale.TAIWAN).format(new Date(last)) : "";
+        if (status != null && status.startsWith("同步已取消"))
+            return folderPart + "同步已取消（點此看詳情）";
         if (status != null && status.startsWith("同步失敗"))
             return folderPart + "同步失敗（點此看詳情）";
         if (status != null && status.startsWith("同步未完全成功"))
@@ -2570,6 +2783,7 @@ public class MainActivity extends Activity {
         }
         localScanRunning = true;
         scanStartedAt = System.currentTimeMillis();
+        scanLastActivityAt = scanStartedAt;
         scanFound = 0;
         scanProcessed = 0;
         scanChanged = 0;
@@ -2577,6 +2791,50 @@ public class MainActivity extends Activity {
         final int generation = ++scanGeneration;
         if (explicit)
             setScanFeedback(LocalDirs.scanProgressText(0, 0, 0));
+        // Scan watchdog: name the stuck step, and stop waiting
+        // in the UI if the provider ignores cancellation past
+        // the 60s inactivity timeout + grace (SyncManager's own
+        // watchdog cancels the scan; this is the UI backstop).
+        Runnable scanWatchdog = new Runnable() {
+            @Override public void run() {
+                if (!localScanRunning || generation != scanGeneration)
+                    return;
+                SyncOperation.Info info = sync.currentScanInfo();
+                if (info != null
+                        && info.lastActivityAt > scanLastActivityAt)
+                    scanLastActivityAt = info.lastActivityAt;
+                long silentSec = (System.currentTimeMillis()
+                        - scanLastActivityAt) / 1000L;
+                String step = info == null ? "掃描原始書庫"
+                        : info.step;
+                if (silentSec >= 65) {
+                    localScanRunning = false;
+                    int forced = ++scanGeneration;
+                    pendingScanReviveUris = null;
+                    pendingScanSyncAfter = false;
+                    pendingScanExplicit = false;
+                    scanPromptShown = true;
+                    setScanFeedback("掃描失敗：逾時，卡在「" + step
+                            + "」，已停止等待。已掃到的書已保留，"
+                            + "請稍後重新掃描；若一直如此，"
+                            + "請關閉重開軟體");
+                    scheduleScanFeedbackClear(forced);
+                    if (sync.getFolderUri() == null)
+                        markStartupStable();
+                    return;
+                }
+                if (!scanPromptShown && silentSec >= 1)
+                    scanPromptShown = true;
+                if (scanPromptShown && silentSec >= 15) {
+                    String text = "掃描中…（" + step + "；已 "
+                            + silentSec + " 秒無進展，60 秒將停止）";
+                    if (!text.equals(scanFeedbackText))
+                        setScanFeedback(text);
+                }
+                scanClearHandler.postDelayed(this, 1000L);
+            }
+        };
+        scanClearHandler.postDelayed(scanWatchdog, 1000L);
         new Thread(() -> {
             int changedScan;
             try {
@@ -2585,6 +2843,7 @@ public class MainActivity extends Activity {
                             runOnUiThread(() -> {
                 if (generation != scanGeneration
                         || !localScanRunning) return;
+                scanLastActivityAt = System.currentTimeMillis();
                 scanFound = found;
                 scanProcessed = processed;
                 scanChanged = changedSoFar;
@@ -2625,21 +2884,20 @@ public class MainActivity extends Activity {
                 if (sync.getFolderUri() == null)
                     markStartupStable();
                 if (changed < 0) {
-                    if (scanPromptShown)
-                        setScanFeedback("掃描失敗：原始書庫路徑無法存取"
-                                + "，請重新選擇");
-                    toast("原始書庫路徑無法存取，請重新選擇（下載與同步目錄不受影響）");
+                    String reason = sync.getLastScanFailure();
+                    scanPromptShown = true;
+                    setScanFeedback(reason != null && !reason.isEmpty()
+                            ? reason
+                            : "掃描失敗：原始書庫路徑無法存取"
+                                    + "，請重新選擇");
+                    scheduleScanFeedbackClear(generation);
+                    if (reason == null || reason.isEmpty())
+                        toast("原始書庫路徑無法存取，請重新選擇（下載與同步目錄不受影響）");
                 } else {
                     if (scanPromptShown) {
                         setScanFeedback("掃描完成：找到 " + scanFound
                                 + " 本，新增／更新 " + changed + " 本");
-                        // Keep the result readable, then clear it
-                        // so the strip does not sit there forever.
-                        scanClearHandler.postDelayed(() -> {
-                            if (generation == scanGeneration
-                                    && !localScanRunning)
-                                setScanFeedback(null);
-                        }, 8000L);
+                        scheduleScanFeedbackClear(generation);
                     }
                     if (changed > 0 && !inReader) {
                         if (inSettingsPage) refreshLocalDirViews();
@@ -2689,6 +2947,67 @@ public class MainActivity extends Activity {
         for (Uri p : sync.getOriginalPaths())
             revive.add(p.toString());
         scanOriginalDirAsync(revive, false, true);
+    }
+
+    /** 「清空書庫並重新掃描」 (Kang): wipe the local book
+     *  records + cover/scan caches and rebuild by rescanning
+     *  the added paths. Original files are never deleted and
+     *  the cloud is not touched; progress / bookmarks /
+     *  highlights / manual shelf / stats are preserved
+     *  (BookStore snapshot) and reattach as each book returns.
+     *  Refused while a scan/sync is running: those hold the
+     *  pre-clear list in memory and would save it straight
+     *  back over the cleared library. */
+    private void confirmClearLibraryAndRescan() {
+        if (localScanRunning || manualSyncRunning
+                || sync.currentSyncInfo() != null
+                || sync.currentScanInfo() != null) {
+            toast("掃描或同步進行中，請等它完成後再清空書庫");
+            return;
+        }
+        boolean noPaths = sync.getOriginalPaths().isEmpty();
+        new AlertDialog.Builder(this)
+                .setTitle("清空書庫並重新掃描？")
+                .setMessage("清除本機書庫紀錄與封面快取，"
+                        + "再重新掃描已加入的路徑重建書櫃。\n\n"
+                        + "原始檔案不會刪除，雲端也不會動。"
+                        + "閱讀進度、書籤、畫線、分類與閱讀統計"
+                        + "都會保留，書掃回來時自動接上。\n\n"
+                        + (noPaths
+                                ? "目前尚未加入本地書庫路徑：清空後"
+                                        + "書櫃會是空的，要加入路徑重新"
+                                        + "掃描、或按立即同步，書才會回來。"
+                                : "雲端下載的書不在原始路徑裡，"
+                                        + "下次同步後會回來。"
+                                        + "大書庫重新掃描需要一些時間。"))
+                .setPositiveButton("清空並重新掃描",
+                        (d, w) -> clearLibraryAndRescan())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void clearLibraryAndRescan() {
+        // Re-check: a scan/sync may have started while the
+        // confirmation dialog was up.
+        if (localScanRunning || manualSyncRunning
+                || sync.currentSyncInfo() != null
+                || sync.currentScanInfo() != null) {
+            toast("掃描或同步進行中，請等它完成後再清空書庫");
+            return;
+        }
+        coverGeneration++; // queued covers are for cleared records
+        new Thread(() -> {
+            int cleared = store.clearLibraryPreservingProgress();
+            deleteRecursive(coverCacheDir());
+            sync.clearScanCache();
+            runOnUiThread(() -> {
+                toast("已清空 " + cleared + " 本書庫紀錄"
+                        + "（進度／書籤／分類保留）");
+                if (!inReader) refreshLibraryOrSettings();
+                if (!sync.getOriginalPaths().isEmpty())
+                    rescanLocalLibrary();
+            });
+        }).start();
     }
 
     private void pickBook() {
@@ -3015,6 +3334,9 @@ public class MainActivity extends Activity {
                             after.note = "清理後重新檢查失敗："
                                     + e.getMessage();
                         }
+                        if (!cleanup.note.isEmpty()
+                                && after.note.isEmpty())
+                            after.note = cleanup.note;
                         final SyncManager.DuplicateCleanup doneCleanup =
                                 cleanup;
                         final SyncManager.DuplicateReport doneAfter =
@@ -3104,6 +3426,18 @@ public class MainActivity extends Activity {
                 + "軟體、按立即同步，或按上方按鈕重新掃描，"
                 + "新書就會加入書櫃。手動重新掃描會把檔案還在"
                 + "資料夾裡的書都找回書櫃（包含先前移除過的）。", 14));
+        Button clearLibrary = bigButton("清空書庫並重新掃描");
+        clearLibrary.setOnClickListener(
+                v -> confirmClearLibraryAndRescan());
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        clearLp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        root.addView(clearLibrary, clearLp);
+        root.addView(label("書櫃紀錄亂掉時可用：清除本機書庫紀錄與"
+                + "封面快取後重新掃描重建。原始檔案不刪、雲端不動；"
+                + "進度、書籤、畫線、分類與統計保留，書回來自動接上。",
+                14));
         TextView status = label(localSyncDirSectionText(), 15);
         localDirStatusViews.add(status);
         root.addView(status);
@@ -3325,6 +3659,17 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, dp(2), 0, dp(4));
         parent.addView(bar, lp);
+        // 取消同步 (stop the running operation) — distinct from
+        // 設定裡的「取消同步設定」(remove the sync folder).
+        Button cancelSync = headerButton("取消同步");
+        cancelSync.setOnClickListener(v -> cancelCurrentSync());
+        cancelSyncButtons.add(cancelSync);
+        LinearLayout.LayoutParams cancelLp =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        cancelLp.setMargins(0, 0, 0, dp(4));
+        parent.addView(cancelSync, cancelLp);
         applySyncFeedback();
         applyScanFeedback();
     }
@@ -3355,6 +3700,58 @@ public class MainActivity extends Activity {
             bar.setProgress(syncFeedbackPercent);
         }
         for (Button b : manualSyncButtons) b.setEnabled(!manualSyncRunning);
+        for (Button b : cancelSyncButtons) {
+            b.setVisibility(manualSyncRunning
+                    ? View.VISIBLE : View.GONE);
+            boolean cancelling = currentSyncHandle != null
+                    && currentSyncHandle.isCancelRequested();
+            b.setEnabled(manualSyncRunning && !cancelling);
+            b.setText(cancelling ? "正在取消同步…" : "取消同步");
+        }
+    }
+
+    private void cancelCurrentSync() {
+        if (!manualSyncRunning || currentSyncHandle == null) return;
+        currentSyncHandle.cancel();
+        SyncOperation.Info info = currentSyncHandle.info();
+        setSyncFeedback(info.percent,
+                "正在取消同步…（" + info.step + "）");
+    }
+
+    /** Running line naming the exact step; after 15s without
+     *  progress it also says when the inactivity timeout will
+     *  stop the wait, instead of counting up forever (Kang's
+     *  245-second screenshot). */
+    private String syncRunningText(SyncOperation.Info info) {
+        if (info.cancelRequested)
+            return "正在取消同步…（" + info.step + "）";
+        String prefix = "單本下載".equals(info.kind)
+                ? "下載中…" : "同步中…";
+        long silentSec = info.silentSeconds(
+                System.currentTimeMillis());
+        if (silentSec >= 15)
+            return prefix + "（" + info.step + "；已 " + silentSec
+                    + " 秒無進展，60 秒將停止）";
+        return prefix + "（" + info.step + "）";
+    }
+
+    /** Terminal sync/scan messages clear themselves after a few
+     *  seconds (Kang: 首頁訊息不要常駐擾人); details stay in the
+     *  settings sync section. Generation-guarded so a newer
+     *  operation's message is never cleared by an older timer. */
+    private void scheduleSyncFeedbackClear(int generation) {
+        syncWatchdogHandler.postDelayed(() -> {
+            if (generation == manualSyncGeneration
+                    && !manualSyncRunning)
+                setSyncFeedback(syncFeedbackPercent, null);
+        }, FEEDBACK_CLEAR_MS);
+    }
+
+    private void scheduleScanFeedbackClear(int generation) {
+        scanClearHandler.postDelayed(() -> {
+            if (generation == scanGeneration && !localScanRunning)
+                setScanFeedback(null);
+        }, FEEDBACK_CLEAR_MS);
     }
 
     /** Library-home version of the sync result: one short line; the
@@ -3375,71 +3772,173 @@ public class MainActivity extends Activity {
         applySyncFeedback();
     }
 
-    /** User-triggered sync with visible progress: bar + stage text while
-     *  running, buttons disabled against double-taps, then an explicit
-     *  同步完成 ✓ / 同步失敗 line with the bar filled. Book uploads can
-     *  legitimately take minutes, so the watchdog is activity-based
-     *  (v1.6): stage/transfer callbacks refresh the last-activity time,
-     *  and only a long silence changes the line to "still transferring"
-     *  — it never declares failure or re-enables buttons mid-transfer. */
+    /** Full sync with visible progress (manual / opening / auto /
+     *  scan-after all share this): bar + exact step while running,
+     *  取消同步 button, 60-second inactivity timeout naming the
+     *  stuck step, then a terminal line that clears itself after
+     *  a few seconds (details stay in settings). A request that
+     *  arrives while another operation runs queues one follow-up
+     *  sync + its after-callback instead of being dropped. */
     private void runManualSync(Runnable after) {
         if (sync.getFolderUri() == null) return;
         if (manualSyncRunning) {
-            toast("同步仍在進行中，請稍候");
+            queuePendingSync(after);
+            SyncOperation.Info info = currentSyncHandle == null
+                    ? null : currentSyncHandle.info();
+            toast("同步仍在進行（"
+                    + (info == null ? "處理中" : info.step)
+                    + "），已排入下一次；可按「取消同步」停止目前同步");
             return;
         }
+        startFullSync(after);
+    }
+
+    private void queuePendingSync(Runnable after) {
+        pendingSyncQueued = true;
+        if (after != null) pendingSyncAfters.add(after);
+    }
+
+    private void startFullSync(Runnable after) {
         saveProgress();
+        startSyncOperation("同步",
+                (handle, progress) -> sync.syncNow(handle, progress),
+                result -> {
+                    if (!inReader) refreshLibraryOrSettings();
+                    if (after != null) after.run();
+                });
+    }
+
+    private void startSyncOperation(String kind, SyncStarter starter,
+                                    SyncTerminal terminal) {
         manualSyncRunning = true;
+        currentSyncKind = kind;
+        currentSyncTerminal = terminal;
+        final SyncManager.SyncHandle handle = sync.newSyncHandle(kind);
+        currentSyncHandle = handle;
         manualSyncStartedAt = System.currentTimeMillis();
         manualSyncLastStageAt = manualSyncStartedAt;
         final int generation = ++manualSyncGeneration;
-        setSyncFeedback(5, "同步中…");
+        setSyncFeedback(5, syncRunningText(handle.info()));
         Runnable watchdog = new Runnable() {
             @Override public void run() {
-                if (!manualSyncRunning || generation != manualSyncGeneration)
+                if (!manualSyncRunning
+                        || generation != manualSyncGeneration)
                     return;
-                long silentSec = (System.currentTimeMillis()
-                        - manualSyncLastStageAt) / 1000;
-                if (silentSec >= 90) {
-                    long elapsedSec = (System.currentTimeMillis()
-                            - manualSyncStartedAt) / 1000;
-                    setSyncFeedback(syncFeedbackPercent,
-                            "同步仍在進行（雲端回應較慢，已等待 "
-                                    + elapsedSec + " 秒）…");
+                SyncOperation.Info info = handle.info();
+                manualSyncLastStageAt = info.lastActivityAt;
+                String text = syncRunningText(info);
+                if (info.percent != syncFeedbackPercent
+                        || !text.equals(syncFeedbackText))
+                    setSyncFeedback(info.percent, text);
+                // Backup abandonment: SyncManager already returns
+                // after the cancel grace, but if its caller thread
+                // somehow never comes back the UI must not wait
+                // forever either.
+                if (info.cancelRequested
+                        && info.cancelRequestedAt > 0
+                        && System.currentTimeMillis()
+                                - info.cancelRequestedAt >= 6000L) {
+                    SyncManager.Result result = new SyncManager.Result();
+                    result.timedOut = info.timedOut;
+                    result.cancelled = !info.timedOut;
+                    result.abandoned = true;
+                    result.stuckStep = info.step;
+                    result.status = (info.timedOut
+                            ? "同步失敗：逾時，卡在「" + info.step
+                                    + "」，已停止等待"
+                            : "同步已取消：停在「" + info.step + "」")
+                            + "。本機進度已保存，未完成的同步下次按"
+                            + "「立即同步」會再試；雲端 App 仍未回應"
+                            + "上一個操作，若重試仍卡住，請關閉重開"
+                            + "軟體後再同步";
+                    int forced = ++manualSyncGeneration;
+                    finishSyncOperation(forced, result,
+                            currentSyncTerminal);
+                    return;
                 }
-                syncWatchdogHandler.postDelayed(this, 20000);
+                syncWatchdogHandler.postDelayed(this, 1000L);
             }
         };
-        syncWatchdogHandler.postDelayed(watchdog, 20000);
+        syncWatchdogHandler.postDelayed(watchdog, 1000L);
         new Thread(() -> {
-            SyncManager.Result result = sync.syncNow(
-                    (percent, stage) -> runOnUiThread(() -> {
-                manualSyncLastStageAt = System.currentTimeMillis();
-                if (generation == manualSyncGeneration && manualSyncRunning) {
-                    setSyncFeedback(percent, "同步中…（" + stage + "）");
-                }
-            }));
-            String status = result.status;
-            runOnUiThread(() -> {
-                if (generation != manualSyncGeneration) return;
-                manualSyncRunning = false;
-                String time = new SimpleDateFormat("HH:mm:ss", Locale.TAIWAN)
-                        .format(new Date());
-                if (result.ok && status != null
-                        && status.startsWith("已同步")) {
-                    setSyncFeedback(100, "同步完成 ✓ " + time + "（" + status + "）");
-                } else {
-                    setSyncFeedback(100, status != null ? status : "同步失敗：未知錯誤");
-                }
-                refreshSyncViews();
-                refreshLocalDirViews();
-                applyRemoteProgressToCurrent();
-                refreshHighlights();
-                refreshBookmarkRibbon();
-                if (inReader) refreshQuickPanel();
-                if (after != null) after.run();
-            });
+            SyncManager.Result result;
+            try {
+                result = starter.run(handle,
+                        (percent, stage) -> runOnUiThread(() -> {
+                    if (generation == manualSyncGeneration
+                            && manualSyncRunning) {
+                        SyncOperation.Info info = handle.info();
+                        String text = syncRunningText(info);
+                        if (percent != syncFeedbackPercent
+                                || !text.equals(syncFeedbackText))
+                            setSyncFeedback(percent, text);
+                    }
+                }));
+            } catch (Exception e) {
+                result = new SyncManager.Result();
+                result.status = "同步失敗：" + e.getMessage()
+                        + "（本機進度已保存，請再按「立即同步」重試）";
+            }
+            final SyncManager.Result done = result;
+            runOnUiThread(() -> finishSyncOperation(
+                    generation, done, terminal));
         }).start();
+    }
+
+    private void finishSyncOperation(int generation,
+                                     SyncManager.Result result,
+                                     SyncTerminal terminal) {
+        if (generation != manualSyncGeneration) return;
+        manualSyncRunning = false;
+        currentSyncHandle = null;
+        currentSyncTerminal = null;
+        lastSyncResult = result;
+        String status = result.status;
+        String time = new SimpleDateFormat("HH:mm:ss", Locale.TAIWAN)
+                .format(new Date());
+        if (result.cancelled || result.timedOut || result.busy) {
+            setSyncFeedback(syncFeedbackPercent,
+                    status != null && !status.isEmpty()
+                            ? status : "同步已取消");
+        } else if ("單本下載".equals(currentSyncKind)) {
+            setSyncFeedback(100, result.ok ? status
+                    : "下載失敗（點該書看原因）");
+        } else if (result.ok && status != null
+                && status.startsWith("已同步")
+                && !result.downloadFailures.isEmpty()) {
+            setSyncFeedback(100, "同步完成 ✓ " + time
+                    + "，但仍有 " + result.downloadFailures.size()
+                    + " 本未下載（點該書看原因）");
+        } else if (result.ok && status != null
+                && status.startsWith("已同步")) {
+            setSyncFeedback(100, "同步完成 ✓ " + time + "（" + status + "）");
+        } else {
+            setSyncFeedback(100, status != null ? status : "同步失敗：未知錯誤");
+        }
+        scheduleSyncFeedbackClear(generation);
+        refreshSyncViews();
+        refreshLocalDirViews();
+        applyRemoteProgressToCurrent();
+        refreshHighlights();
+        refreshBookmarkRibbon();
+        if (inReader) refreshQuickPanel();
+        if (terminal != null) terminal.onDone(result);
+        // Queued follow-up sync: run it after a normal finish;
+        // after cancel/timeout/busy only run its callbacks, so
+        // cancelling really stops syncing until the user retries.
+        if (pendingSyncQueued) {
+            List<Runnable> afters = new ArrayList<>(pendingSyncAfters);
+            pendingSyncQueued = false;
+            pendingSyncAfters.clear();
+            if (!result.cancelled && !result.timedOut && !result.busy
+                    && sync.getFolderUri() != null) {
+                startFullSync(() -> {
+                    for (Runnable r : afters) r.run();
+                });
+            } else {
+                for (Runnable r : afters) r.run();
+            }
+        }
     }
 
     /** After a sync, if the cloud had newer progress for the book being
@@ -3621,6 +4120,7 @@ public class MainActivity extends Activity {
                 format = BookFormats.fromMime(
                         getContentResolver().getType(uri));
             if (format.isEmpty() || "doc".equals(format)
+                    || BookFormats.isSystemLogFile(name)
                     || sync.localDirConflict(uri, true) != null) {
                 rejected++;
                 continue;
@@ -3674,6 +4174,10 @@ public class MainActivity extends Activity {
             toast("舊版 DOC 尚未支援，請先另存為 DOCX、EPUB 或 PDF");
             return;
         }
+        if (BookFormats.isSystemLogFile(name)) {
+            toast("這是系統錯誤記錄檔，不是書籍，未加入書庫");
+            return;
+        }
         String baseTitle = BookFormats.stripExtension(name);
         // v1.6: identity is the content SHA-256 (background thread so a
         // large book does not freeze the UI). Match an existing record
@@ -3724,6 +4228,11 @@ public class MainActivity extends Activity {
                                 .getDocumentId(uri)));
                     } catch (Exception ignored) {}
                 }
+                try {
+                    if (BookFormats.comicFolderOfFilePath(
+                            DocumentsContract.getDocumentId(uri)))
+                        book.comicFolder = true;
+                } catch (Exception ignored) {}
                 book.format = bookFormat;
                 book.size = bookSize;
                 // v1.10: a newly picked book with zero progress gets
@@ -3742,7 +4251,19 @@ public class MainActivity extends Activity {
     }
 
     private boolean isComic() {
-        return currentBook != null && BookFormats.isComic(currentBook.format);
+        return currentBook != null && (BookFormats.isComic(currentBook.format)
+                || imageBookComic);
+    }
+
+    private static boolean isMobiFormat(String format) {
+        return "mobi".equals(format) || "azw".equals(format)
+                || "azw3".equals(format);
+    }
+
+    /** Seekable channel for a book uri (file:// or SAF fd), for
+     *  streaming MOBI reads. Caller closes the fd. */
+    private FileChannel bookChannel(ParcelFileDescriptor fd) {
+        return new FileInputStream(fd.getFileDescriptor()).getChannel();
     }
 
     /** Image-page reading: PDF original mode or comic archive. Page
@@ -3831,6 +4352,7 @@ public class MainActivity extends Activity {
         stopTts(false);
         flushStats();
         currentBook = book;
+        imageBookComic = false;
         statsLastTickAt = System.currentTimeMillis();
         statsLastActivityAt = statsLastTickAt;
         statsHandler.removeCallbacks(statsTick);
@@ -3866,6 +4388,7 @@ public class MainActivity extends Activity {
         cloudButtons.clear();
         cloudButtonNames.clear();
         manualSyncButtons.clear();
+        cancelSyncButtons.clear();
         syncProgressBars.clear();
         syncFeedbackViews.clear();
         scanFeedbackViews.clear();
@@ -5292,6 +5815,7 @@ public class MainActivity extends Activity {
         e.format = currentBook.format;
         e.size = currentBook.size;
         e.shelf = currentBook.shelf;
+        e.comicFolder = currentBook.comicFolder;
         e.textLen = currentBook.textLen;
         e.pdfTotal = currentBook.pdfTotal;
         e.createdAt = e.updatedAt = System.currentTimeMillis();
@@ -6019,14 +6543,16 @@ public class MainActivity extends Activity {
      *  vertical columns of single letters (Kang's screenshot),
      *  and provider English stacks never reach the screen. */
     private void showReaderError(String kind,
-                                 BookStore.Book book, Exception e) {
+                                 BookStore.Book book, Throwable e) {
         loading = false;
         pdfImage.setVisibility(View.GONE);
         textView.setVisibility(View.VISIBLE);
         textView.setVertical(false);
+        String msg = e instanceof OutOfMemoryError
+                ? "這本書太大了，裝置記憶體不足，無法開啟。"
+                : e != null ? e.getMessage() : null;
         textView.setBookText(LocalDirs.openFailureMessage(kind,
-                book != null ? book.title : "",
-                e != null ? e.getMessage() : null), 0);
+                book != null ? book.title : "", msg), 0);
         updateFooter();
     }
 
@@ -6038,6 +6564,32 @@ public class MainActivity extends Activity {
         final BookStore.Book book = currentBook;
         new Thread(() -> {
             try {
+                // v1.29: image MOBI/AZW3/EPUB (comic) must not go
+                // through the text parser — whole-book reads
+                // OOM-crashed on Kang's 伊藤潤二 MOBI and 龍狼傳
+                // EPUB, leaving 載入中 forever. Probe small
+                // entries only; image-dominant books switch to
+                // the comic reader and stream pages to disk.
+                if (isMobiFormat(book.format)
+                        || "epub".equals(book.format)) {
+                    boolean imageBook;
+                    try (ParcelFileDescriptor fd = openBookFd(book.uri)) {
+                        imageBook = isMobiFormat(book.format)
+                                ? MobiBook.isImageBook(MobiBook.probe(
+                                        bookChannel(fd)))
+                                : EpubBook.isImageBook(EpubBook.probe(
+                                        bookChannel(fd)));
+                    }
+                    if (imageBook) {
+                        runOnUiThread(() -> {
+                            if (currentBook != book) return;
+                            imageBookComic = true;
+                            buildReaderUi();
+                            loadComic();
+                        });
+                        return;
+                    }
+                }
                 // Older caches expire via the versioned name: v1.0
                 // ("-pdf.txt") held scrambled text for vertical books, v1.1/
                 // v1.2 ("-pdf-v2-…") has no figure markers.
@@ -6072,8 +6624,9 @@ public class MainActivity extends Activity {
                         }
                     }
                 } else if (book.format.equals("epub")) {
-                    try (InputStream is = openBookStream(book.uri)) {
-                        EpubParser.Result r = EpubParser.parse(is);
+                    try (ParcelFileDescriptor fd = openBookFd(book.uri)) {
+                        EpubParser.Result r = EpubBook.parseText(
+                                bookChannel(fd));
                         if (!r.title.isEmpty()) book.title = r.title;
                         text = r.text;
                         toc = r.toc;
@@ -6110,9 +6663,16 @@ public class MainActivity extends Activity {
                             book.pdfDetected == 1 ? "vertical" : "horizontal");
                 } else {
                     // v1.7 text formats: TXT/MOBI/AZW3/FB2/DOCX/HTML/MD/RTF.
+                    // MOBI streams record by record (never readAll).
                     TextBookParser.Result r;
-                    try (InputStream is = openBookStream(book.uri)) {
-                        r = TextBookParser.parse(book.format, is);
+                    if (isMobiFormat(book.format)) {
+                        try (ParcelFileDescriptor fd = openBookFd(book.uri)) {
+                            r = MobiBook.parseText(bookChannel(fd));
+                        }
+                    } else {
+                        try (InputStream is = openBookStream(book.uri)) {
+                            r = TextBookParser.parse(book.format, is);
+                        }
                     }
                     if (!r.title.isEmpty()
                             && (book.title.isEmpty()
@@ -6141,8 +6701,8 @@ public class MainActivity extends Activity {
                 // detection over the extracted text.
                 if (toc.isEmpty()) toc = loadTocCache(book);
                 if (toc.isEmpty() && book.format.equals("epub")) {
-                    try (InputStream is = openBookStream(book.uri)) {
-                        toc = EpubParser.parse(is).toc;
+                    try (ParcelFileDescriptor fd = openBookFd(book.uri)) {
+                        toc = EpubBook.parseText(bookChannel(fd)).toc;
                         saveTocCache(book, toc);
                     } catch (Exception ignored) {}
                 }
@@ -6204,7 +6764,7 @@ public class MainActivity extends Activity {
                     refreshHighlights();
                     updateFooter();
                 });
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 runOnUiThread(() -> {
                     if (currentBook != book) return;
                     showReaderError("", book, e);
@@ -6243,6 +6803,35 @@ public class MainActivity extends Activity {
             File temp = null;
             try {
                 List<String> pages = cached;
+                if (pages == null && "epub".equals(book.format)) {
+                    // Image EPUB: stream spine page images one by
+                    // one straight from the fd (ZIP directory
+                    // reads, no temp copy, no whole-book RAM).
+                    deleteRecursive(comicDir);
+                    try (ParcelFileDescriptor fd = openBookFd(book.uri)) {
+                        pages = EpubBook.extractImages(bookChannel(fd),
+                                comicDir,
+                                (done, total) -> runOnUiThread(() -> {
+                                    if (loading && currentBook == book)
+                                        footer.setText("漫畫解壓縮中… " + done
+                                                + " / " + total + " 頁");
+                                }));
+                    }
+                }
+                if (pages == null && isMobiFormat(book.format)) {
+                    // Image MOBI: stream image records page by page
+                    // straight from the fd, no temp copy of the book.
+                    deleteRecursive(comicDir);
+                    try (ParcelFileDescriptor fd = openBookFd(book.uri)) {
+                        pages = MobiBook.extractImages(bookChannel(fd),
+                                comicDir,
+                                (done, total) -> runOnUiThread(() -> {
+                                    if (loading && currentBook == book)
+                                        footer.setText("漫畫解壓縮中… " + done
+                                                + " / " + total + " 頁");
+                                }));
+                    }
+                }
                 if (pages == null) {
                     File source;
                     Uri u = Uri.parse(book.uri);
@@ -6294,7 +6883,7 @@ public class MainActivity extends Activity {
                     renderComicPage();
                     updateFooter();
                 });
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 deleteRecursive(comicDir);
                 runOnUiThread(() -> {
                     if (currentBook != book) return;
@@ -6818,25 +7407,16 @@ public class MainActivity extends Activity {
         }
     }
     // ---------- sync ----------
+    /** Opening / auto sync: same visible, cancellable operation
+     *  as manual sync (Kang's 245-second hang was this path).
+     *  Silent only when no sync folder is configured. */
     private void runSync(Runnable after) {
-        if (sync.getFolderUri() == null) return; // automatic sync: stay silent
-        saveProgress();
-        new Thread(() -> {
-            try {
-                sync.syncNow(null);
-            } catch (Exception ignored) {
-                // Status text already reports the failure; the
-                // completion callback must still run so startup
-                // can mark stable and the UI refreshes.
-            }
-            runOnUiThread(() -> {
-                refreshSyncViews();
-                refreshLocalDirViews();
-                applyRemoteProgressToCurrent();
-                refreshHighlights();
-                if (after != null) after.run();
-            });
-        }).start();
+        if (sync.getFolderUri() == null) return;
+        if (manualSyncRunning) {
+            queuePendingSync(after);
+            return;
+        }
+        startFullSync(after);
     }
 
     private String fontPreviewText() {

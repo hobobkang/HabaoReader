@@ -892,6 +892,71 @@ public class SyncCoreTest {
                 && "cbz".equals(manualShelfPlan.merged.get(0).format)
                 && manualShelfPlan.uploads.size() == 1,
                 "comicNoSync follows manual shelf, not format");
+        // Kang regression: a MOBI whose title contains 漫畫 but
+        // sits in the book shelf must NOT be treated as a comic
+        // by sync download (shelf = manual move, else format;
+        // MOBI defaults to book). With comicNoSync on and the
+        // cloud file present, the download is planned.
+        SyncCore.Record mobiRemote = new SyncCore.Record();
+        mobiRemote.title = "伊藤潤二恐怖漫畫精選 - 第16卷";
+        mobiRemote.format = "mobi"; mobiRemote.size = 90000000;
+        mobiRemote.hash = SyncCore.sha256Hex(
+                "mobi16".getBytes("UTF-8"));
+        mobiRemote.id = mobiRemote.hash;
+        mobiRemote.legacyId = SyncCore.legacyId(
+                mobiRemote.title, mobiRemote.size);
+        mobiRemote.updatedAt = 100000;
+        mobiRemote.cloudFile = SyncCore.cloudFileName(
+                mobiRemote.title, mobiRemote.hash, "mobi");
+        check(!SyncCore.isComicShelf(mobiRemote),
+                "MOBI with 漫畫 in title is book shelf, not comic");
+        SyncCore.Plan mobiPlan = SyncCore.plan(
+                Arrays.asList(), Arrays.asList(mobiRemote.copy()),
+                Arrays.asList(mobiRemote.cloudFile),
+                Arrays.asList(), true);
+        check(mobiPlan.downloads.size() == 1
+                && mobiPlan.excludedComics == 0
+                && mobiPlan.noCloudFile.isEmpty(),
+                "book-shelf MOBI downloads under comicNoSync");
+        // Same MOBI found under comic/: comic shelf, so
+        // comicNoSync excludes it; manual move to book wins.
+        SyncCore.Record mobiComicFolder = mobiRemote.copy();
+        mobiComicFolder.comicFolder = true;
+        check(SyncCore.isComicShelf(mobiComicFolder),
+                "comic-folder MOBI is comic shelf");
+        SyncCore.Plan mobiFolderPlan = SyncCore.plan(
+                Arrays.asList(mobiComicFolder.copy()),
+                Arrays.asList(), Arrays.asList(),
+                Arrays.asList(), true);
+        check(mobiFolderPlan.uploads.isEmpty()
+                && mobiFolderPlan.excludedComics == 1,
+                "comic-folder MOBI excluded under comicNoSync");
+        mobiComicFolder.shelf = "book";
+        mobiComicFolder.shelfUpdatedAt = 200000;
+        check(!SyncCore.isComicShelf(mobiComicFolder),
+                "manual book beats comic folder in sync");
+        // comicNoSync default: fresh install on, existing
+        // install off, stored choice never overwritten.
+        check(SyncCore.resolveComicNoSync(null, false),
+                "comicNoSync fresh install default on");
+        check(!SyncCore.resolveComicNoSync(null, true),
+                "comicNoSync existing install keeps off");
+        check(!SyncCore.resolveComicNoSync(false, false)
+                && SyncCore.resolveComicNoSync(true, true),
+                "comicNoSync stored choice preserved");
+        // Same record but the cloud book file is missing: no
+        // download can happen, and the plan must say so
+        // (noCloudFile) instead of silently succeeding.
+        SyncCore.Plan mobiNoFile = SyncCore.plan(
+                Arrays.asList(), Arrays.asList(mobiRemote.copy()),
+                Arrays.asList(), Arrays.asList(), true);
+        check(mobiNoFile.downloads.isEmpty()
+                && mobiNoFile.noCloudFile.size() == 1
+                && mobiNoFile.merged.size() == 1,
+                "cloud record without book file recorded, not silent");
+        // Excluded comics carry titles for the tap prompt.
+        check(comicOn.excludedTitles.size() == 2,
+                "excluded comic titles recorded for prompt");
         // Shelf conflict: newest manual move decides eligibility
         // for the whole same-book group.
         SyncCore.Record conflictLocal = comicLocal.copy();
@@ -1060,6 +1125,127 @@ public class SyncCoreTest {
                 "successful write with nothing pending is settled");
         check(!SyncCore.closeSyncNeedsRetry(false, false),
                 "nothing pending needs no retry");
+
+        // System error log imported as a book: never uploaded,
+        // never downloaded, dropped from merged, cloud file
+        // deleted (cleanup propagates to every device).
+        SyncCore.Record errLocal = new SyncCore.Record();
+        errLocal.title = "errpro_1007000_09.15";
+        errLocal.format = "txt"; errLocal.size = 12345;
+        errLocal.hash = SyncCore.sha256Hex(
+                "errpro".getBytes("UTF-8"));
+        errLocal.id = errLocal.hash;
+        errLocal.legacyId = SyncCore.legacyId(
+                errLocal.title, errLocal.size);
+        errLocal.updatedAt = 100000;
+        errLocal.hasLocalFile = true;
+        errLocal.cloudFile = SyncCore.cloudFileName(
+                errLocal.title, errLocal.hash, "txt");
+        SyncCore.Plan errPlan = SyncCore.plan(
+                Arrays.asList(errLocal),
+                Arrays.asList(errLocal.copy()),
+                Arrays.asList(errLocal.cloudFile),
+                Arrays.asList(), false);
+        check(errPlan.merged.isEmpty()
+                && errPlan.uploads.isEmpty()
+                && errPlan.downloads.isEmpty()
+                && errPlan.cloudFilesToDelete.contains(
+                        errLocal.cloudFile)
+                && errPlan.deletedFromCloud == 1,
+                "errpro record cleaned, cloud file deleted");
+        check(SyncCore.orphanRecords(
+                Arrays.asList(errLocal.cloudFile),
+                Arrays.asList()).isEmpty(),
+                "errpro orphan cloud file not downloaded");
+
+        // ---- clear library + rescan: snapshot reattach ----
+        // Snapshot: real progress + manual shelf. Fresh rescan
+        // record: zero progress, file mtime stamp, new folder.
+        SyncCore.Record snap = new SyncCore.Record();
+        snap.title = "伊藤潤二恐怖漫畫精選 - 第01卷";
+        snap.format = "mobi"; snap.size = 50000000L;
+        snap.hash = SyncCore.sha256Hex("ito".getBytes("UTF-8"));
+        snap.id = snap.hash;
+        snap.legacyId = SyncCore.legacyId(snap.title, snap.size);
+        snap.offset = 0; snap.pdfPage = 120; snap.pdfTotal = 200;
+        snap.updatedAt = 200000;
+        snap.shelf = "comic"; snap.shelfUpdatedAt = 150000;
+        snap.sourceFolder = "舊資料夾";
+        snap.cloudFile = SyncCore.cloudFileName(
+                snap.title, snap.hash, "mobi");
+        SyncCore.Record fresh = snap.copy();
+        fresh.pdfPage = 0; fresh.pdfTotal = 0;
+        fresh.updatedAt = 100000; // file mtime
+        fresh.shelf = ""; fresh.shelfUpdatedAt = 0;
+        fresh.sourceFolder = "伊藤潤二";
+        fresh.cloudFile = "";
+        fresh.hasLocalFile = true;
+        SyncCore.Record restoredSnap =
+                SyncCore.restoreClearedSnapshot(fresh, snap);
+        check(restoredSnap.pdfPage == 120 && restoredSnap.pdfTotal == 200
+                && restoredSnap.updatedAt == 200000,
+                "clear+rescan: snapshot progress reattached");
+        check("comic".equals(restoredSnap.shelf)
+                && restoredSnap.shelfUpdatedAt == 150000,
+                "clear+rescan: manual shelf reattached");
+        check("伊藤潤二".equals(restoredSnap.sourceFolder),
+                "clear+rescan: fresh source folder wins");
+        check(restoredSnap.cloudFile.equals(snap.cloudFile),
+                "clear+rescan: cloud file name retained");
+        // Fresh record with genuinely newer progress (cloud)
+        // must win over the snapshot.
+        SyncCore.Record newer = fresh.copy();
+        newer.pdfPage = 150; newer.pdfTotal = 200;
+        newer.updatedAt = 300000;
+        SyncCore.Record restoredNewer =
+                SyncCore.restoreClearedSnapshot(newer, snap);
+        check(restoredNewer.pdfPage == 150
+                && restoredNewer.updatedAt == 300000,
+                "clear+rescan: newer fresh progress wins");
+        // A fresh near-zero stamp must not erase snapshot
+        // progress (opened once at page 1 after clearing).
+        SyncCore.Record nearZero = fresh.copy();
+        nearZero.pdfPage = 1; nearZero.pdfTotal = 200;
+        nearZero.updatedAt = 400000;
+        SyncCore.Record restoredNz =
+                SyncCore.restoreClearedSnapshot(nearZero, snap);
+        check(restoredNz.pdfPage == 120,
+                "clear+rescan: near-zero fresh does not erase progress");
+
+        // ---- duplicate cloud books/ folders (books + books (1)) ----
+        // Two devices created books/ at once; Drive renamed one
+        // copy. Both must be recognised and read merged, uploads
+        // consolidate into the exact "books".
+        check(SyncCore.isBooksDirName("books"), "books dir exact");
+        check(SyncCore.isBooksDirName("books (1)"),
+                "books dir duplicate (1)");
+        check(SyncCore.isBooksDirName("books (12)"),
+                "books dir duplicate (12)");
+        check(SyncCore.isBooksDirName("Books (2)"),
+                "books dir case-insensitive");
+        check(SyncCore.isBooksDirName("books (copy)"),
+                "books dir copy suffix");
+        check(!SyncCore.isBooksDirName("books 2024"),
+                "user folder books 2024 not adopted");
+        check(!SyncCore.isBooksDirName("my books"),
+                "user folder my books not adopted");
+        check(!SyncCore.isBooksDirName("books (0)"),
+                "books (0) not a duplicate suffix");
+        check(!SyncCore.isBooksDirName("books ()"),
+                "books () not a duplicate suffix");
+        check(!SyncCore.isBooksDirName("books (1) old"),
+                "books (1) old not adopted");
+        check(!SyncCore.isBooksDirName("books__x.epub"),
+                "fallback file not a books dir");
+        check(!SyncCore.isBooksDirName(null), "null not a books dir");
+        check(SyncCore.booksDirRank("books") == 0
+                && SyncCore.booksDirRank("books (1)") == 1
+                && SyncCore.booksDirRank("books (2)") == 2
+                && SyncCore.booksDirRank("books") <
+                        SyncCore.booksDirRank("books (1)")
+                && SyncCore.booksDirRank("books (1)") <
+                        SyncCore.booksDirRank("books (copy)"),
+                "books dir rank: exact first, then suffix order");
 
         System.out.println("ALL TESTS PASSED");
     }

@@ -110,7 +110,7 @@ if (all == null || current == null) return null;
 List<BookStore.Book> comics = new ArrayList<>();
 for (BookStore.Book b: all) {
 if (BookFormats.SHELF_COMIC.equals(
-BookFormats.shelfOf(b.format, b.shelf)))
+BookFormats.shelfOf(b.format, b.shelf, b.comicFolder)))
 comics.add(b);
 }
 for (ComicSeries.Series s: ComicSeries.group(comics)) {

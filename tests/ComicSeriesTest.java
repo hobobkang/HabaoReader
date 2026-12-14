@@ -256,6 +256,21 @@ check(BookFormats.SHELF_COMIC.equals(
 BookFormats.shelfOf("cbz", "")), "auto when no manual");
 check(BookFormats.SHELF_COMIC.equals(
 BookFormats.shelfOf("cbz", "junk")), "junk manual ignored");
+// Comic-folder path hint (Kang: MOBI under comic/).
+check(BookFormats.SHELF_COMIC.equals(
+BookFormats.shelfOf("mobi", "", true)), "comic-folder MOBI comic shelf");
+check(BookFormats.SHELF_BOOK.equals(
+BookFormats.shelfOf("mobi", "book", true)), "manual book beats comic folder");
+check(BookFormats.SHELF_BOOK.equals(
+BookFormats.shelfOf("mobi", "", false)), "plain MOBI book shelf");
+check(BookFormats.hasComicFolder("primary:comic/伊藤潤二"), "comic ancestor");
+check(BookFormats.hasComicFolder("primary:Books/漫畫收藏/系列"), "漫畫 ancestor");
+check(BookFormats.hasComicFolder("Comics"), "Comics root");
+check(!BookFormats.hasComicFolder("primary:Books/小說"), "no comic ancestor");
+check(BookFormats.comicFolderOfFilePath(
+"primary:comic/伊藤潤二恐怖漫畫精選 - 第16卷.mobi"), "file under comic/");
+check(!BookFormats.comicFolderOfFilePath(
+"primary:Books/comic漫畫小說.epub"), "comic in file name only");
 System.out.println("ALL PASS");
 }
 }

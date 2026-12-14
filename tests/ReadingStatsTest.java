@@ -4,10 +4,16 @@ import java.util.*;
 /** Reading-stats tests: per-device daily merge (max, no double
  *  count), shelf filter, week/streak/last7, month/quarter/year
  *  periods with distinct-book counts.
- *  Run: javac -encoding UTF-8 -d /tmp/t \
+ *  Run: javac -encoding UTF-8 -cp <android.jar> -d /tmp/t \
  *  src/com/kang/watermelonreader/BookFormats.java \
+ *  src/com/kang/watermelonreader/ComicSeries.java \
+ *  src/com/kang/watermelonreader/BookStore.java \
+ *  src/com/kang/watermelonreader/SyncCore.java \
+ *  src/com/kang/watermelonreader/ProgressCore.java \
+ *  src/com/kang/watermelonreader/Annotations.java \
  *  src/com/kang/watermelonreader/ReadingStats.java \
- *  tests/ReadingStatsTest.java && java -cp /tmp/t ReadingStatsTest */
+ *  tests/ReadingStatsTest.java \
+ *  && java -cp /tmp/t:<android.jar> ReadingStatsTest */
 public class ReadingStatsTest {
     static void check(boolean c, String m) {
         if (!c) throw new AssertionError(m);
@@ -18,9 +24,9 @@ public class ReadingStatsTest {
         // Device A reads book X 600s, device B same book 300s,
         // same day: total 900, re-merge must not double.
         list = ReadingStats.addSeconds(list, "devA", "2026-12-14",
-                "hashX", "", "書X", "epub", "", 100, 600);
+                "hashX", "", "書X", "epub", "", false, 100, 600);
         list = ReadingStats.addSeconds(list, "devB", "2026-12-14",
-                "hashX", "", "書X", "epub", "", 100, 300);
+                "hashX", "", "書X", "epub", "", false, 100, 300);
         list = ReadingStats.merge(list);
         list = ReadingStats.merge(list);
         check(ReadingStats.totalSeconds(list) == 900,
@@ -35,9 +41,9 @@ public class ReadingStatsTest {
                 "same key keeps max seconds");
         // Comic + manual shelf override.
         list = ReadingStats.addSeconds(list, "devA", "2026-12-14",
-                "hashC", "", "漫畫C", "cbz", "", 100, 120);
+                "hashC", "", "漫畫C", "cbz", "", false, 100, 120);
         list = ReadingStats.addSeconds(list, "devA", "2026-12-13",
-                "hashP", "", "PDF漫畫", "pdf", "comic", 100, 60);
+                "hashP", "", "PDF漫畫", "pdf", "comic", false, 100, 60);
         check(ReadingStats.totalSeconds(ReadingStats
                 .filterShelf(list, "book")) == 900,
                 "book shelf excludes comics");
@@ -46,6 +52,16 @@ public class ReadingStatsTest {
                 "comic shelf incl. manual override");
         check(ReadingStats.isComic(list.get(list.size() - 1)),
                 "isComic shelf classification");
+        // MOBI under comic/ counts as comic; manual book wins.
+        List<ReadingStats.Entry> folderStats =
+                ReadingStats.addSeconds(new ArrayList<>(), "devA",
+                        "2026-12-14", "hashM", "", "伊藤潤二",
+                        "mobi", "", true, 100, 45);
+        check(ReadingStats.totalSeconds(ReadingStats
+                .filterShelf(folderStats, "comic")) == 45
+                && ReadingStats.filterShelf(folderStats, "book")
+                        .isEmpty(),
+                "comic-folder MOBI stats on comic shelf");
         // Week / streak / last7 (2026-12-14 is a Monday).
         check(ReadingStats.weekStart("2026-12-14")
                 .equals("2026-12-14"), "week starts Monday");
@@ -59,9 +75,9 @@ public class ReadingStatsTest {
         check(l7[6] == 1020 && l7[5] == 60, "last7 buckets");
         // Periods: add last month + last year entries.
         list = ReadingStats.addSeconds(list, "devA", "2026-11-20",
-                "hashX", "", "書X", "epub", "", 100, 1800);
+                "hashX", "", "書X", "epub", "", false, 100, 1800);
         list = ReadingStats.addSeconds(list, "devA", "2025-12-01",
-                "hashY", "", "書Y", "epub", "", 100, 3600);
+                "hashY", "", "書Y", "epub", "", false, 100, 3600);
         List<ReadingStats.Period> months = ReadingStats.periods(
                 list, ReadingStats.PERIOD_MONTH, "2026-12-14");
         check(months.size() == 3
@@ -85,6 +101,47 @@ public class ReadingStatsTest {
                 && perBook.get(0).seconds == 3600
                 && perBook.get(1).seconds == 2700,
                 "per-book totals sorted");
+        // Complete display names (Kang: Vol.04 alone is
+        // meaningless) for comics AND books.
+        List<ReadingStats.Entry> named = new ArrayList<>();
+        named = ReadingStats.addSeconds(named, "devA",
+                "2026-12-14", "hashV4", "", "Vol.04", "cbz",
+                "", "龍狼傳", false, 100, 30);
+        check(ReadingStats.displayTitle(
+                ReadingStats.perBook(named).get(0))
+                .equals("龍狼傳 Vol.04"),
+                "comic episode-only title gets series name");
+        java.util.function.Function<String[], String> disp =
+                x -> {
+                    ReadingStats.Entry e =
+                            new ReadingStats.Entry();
+                    e.title = x[0]; e.format = x[1];
+                    e.sourceFolder = x[2];
+                    return ReadingStats.displayTitle(e);
+                };
+        check(disp.apply(new String[]{"第4冊", "epub",
+                "哈利波特"}).equals("哈利波特 第4冊"),
+                "book volume-only title gets series name");
+        check(disp.apply(new String[]{"Vol.04 決戰", "epub",
+                "某系列"}).equals("某系列 Vol.04 決戰"),
+                "episode-led book title gets series name");
+        check(disp.apply(new String[]{"進擊的巨人 第01集",
+                "cbz", "進擊的巨人"})
+                .equals("進擊的巨人 第01集"),
+                "full title not duplicated");
+        check(disp.apply(new String[]{"猴子不問問題", "epub",
+                "管理學"}).equals("猴子不問問題"),
+                "standalone book title unchanged");
+        // sourceFolder survives merge with an older copy
+        // that lacks it (pre-fix entries / other device).
+        ReadingStats.Entry bare = named.get(0).copy();
+        bare.sourceFolder = "";
+        List<ReadingStats.Entry> mergedNamed =
+                ReadingStats.merge(Arrays.asList(
+                        named.get(0), bare));
+        check(ReadingStats.displayTitle(mergedNamed.get(0))
+                .equals("龍狼傳 Vol.04"),
+                "merge keeps sourceFolder");
         check(ReadingStats.formatDuration(45).equals("45 秒")
                 && ReadingStats.formatDuration(2700).equals("45 分")
                 && ReadingStats.formatDuration(8100)

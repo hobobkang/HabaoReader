@@ -109,6 +109,9 @@ public class Annotations {
         // format); lets 漫畫完全不同步 exclude comic bookmarks/
         // highlights too. Legacy entries fall back to matching.
         public String shelf = "";
+        // Book sat under a comic/manga/漫畫 folder (auto comic
+        // shelf even for MOBI/PDF); manual shelf still wins.
+        public boolean comicFolder = false;
         // Position.
         public int offset = 0;
         public int endOffset = 0;   // highlight end (exclusive)
@@ -130,7 +133,7 @@ public class Annotations {
             Entry e = new Entry();
             e.id = id; e.kind = kind; e.hash = hash; e.legacyId = legacyId;
             e.title = title; e.format = format; e.size = size;
-            e.shelf = shelf;
+            e.shelf = shelf; e.comicFolder = comicFolder;
             e.offset = offset; e.endOffset = endOffset;
             e.pdfPage = pdfPage; e.pdfTotal = pdfTotal; e.textLen = textLen;
             e.quote = quote; e.color = color; e.style = style;

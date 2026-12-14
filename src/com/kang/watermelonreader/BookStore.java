@@ -10,8 +10,12 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /** Local book list + reading progress, stored as JSON in SharedPreferences. */
 public class BookStore {
@@ -45,6 +49,13 @@ public class BookStore {
         // synced via the progress JSON so downloaded copies
         // group into the same series (ComicSeries).
         public String sourceFolder = "";
+        // Found under a comic/manga/漫畫 folder when scanned or
+        // imported: automatic comic-shelf classification even
+        // for MOBI/PDF/EPUB (manual shelf still wins). Synced
+        // via the progress JSON so other devices shelve it the
+        // same; a rescan refreshes it for already-imported
+        // books (Kang: MOBI under comic/ sat in 書籍櫃).
+        public boolean comicFolder = false;
         // When the book first joined THIS device's library
         // (加入時間 sort). Device-local: deliberately not in
         // SyncCore.Record, so sync never rewrites it; 0 for
@@ -73,6 +84,7 @@ public class BookStore {
             o.put("shelf", shelf);
             o.put("shelfUpdatedAt", shelfUpdatedAt);
             o.put("sourceFolder", sourceFolder);
+            o.put("comicFolder", comicFolder);
             o.put("addedAt", addedAt);
             o.put("percent", percent());
             return o;
@@ -92,6 +104,7 @@ public class BookStore {
             b.shelf = o.optString("shelf");
             b.shelfUpdatedAt = o.optLong("shelfUpdatedAt");
             b.sourceFolder = o.optString("sourceFolder");
+            b.comicFolder = o.optBoolean("comicFolder");
             b.addedAt = o.optLong("addedAt");
             if (b.hash.isEmpty() && SyncCore.isHashId(b.id)) b.hash = b.id;
             return b;
@@ -107,6 +120,7 @@ public class BookStore {
             r.updatedAt = updatedAt; r.cloudFile = cloudFile;
             r.shelf = shelf; r.shelfUpdatedAt = shelfUpdatedAt;
             r.sourceFolder = sourceFolder;
+            r.comicFolder = comicFolder;
             r.hasLocalFile = uri != null && !uri.isEmpty();
             return r;
         }
@@ -121,6 +135,7 @@ public class BookStore {
             updatedAt = r.updatedAt; cloudFile = r.cloudFile;
             shelf = r.shelf; shelfUpdatedAt = r.shelfUpdatedAt;
             sourceFolder = r.sourceFolder;
+            comicFolder = r.comicFolder;
         }
 
         public static Book fromRecord(SyncCore.Record r, String uri) {
@@ -137,6 +152,13 @@ public class BookStore {
      *  MainActivity surfaces it once so the user knows some
      *  records were rebuilt instead of silently vanishing. */
     public volatile String quarantineNote = "";
+    /** Pre-clear snapshot cache (null = not loaded yet). After
+     *  「清空書庫並重新掃描」 the cleared records live under the
+     *  "clearedSnapshot" key so progress / manual shelf can be
+     *  reattached as each book comes back (rescan, sync, manual
+     *  re-open); an entry is dropped once reattached, so later
+     *  deliberate progress changes are never overridden by it. */
+    private List<Book> clearedSnapshotCache = null;
 
     public BookStore(Context ctx) {
         appContext = ctx.getApplicationContext();
@@ -254,11 +276,119 @@ public class BookStore {
     }
 
     public synchronized void save(List<Book> list) {
+        reattachClearedSnapshot(list);
         try {
             JSONArray arr = new JSONArray();
             for (Book b : list) arr.put(b.toJson());
             prefs.edit().putString("list", arr.toString()).apply();
         } catch (Exception ignored) {}
+    }
+
+    // ---------- clear library, keep progress (v1.29) ----------
+    // 「清空書庫並重新掃描」: the book list is wiped so a rescan
+    // rebuilds it from the files, but progress lives IN these
+    // records (and comic-no-sync progress exists nowhere else),
+    // so clearing first snapshots them. Bookmarks/highlights,
+    // tombstones and reading stats are separate keys and are
+    // not touched at all. Original files and the cloud are
+    // never touched by clearing.
+
+    private synchronized List<Book> loadClearedSnapshot() {
+        if (clearedSnapshotCache != null) return clearedSnapshotCache;
+        List<Book> list = new ArrayList<>();
+        JSONArray arr = loadArray("clearedSnapshot", "清空前進度快照");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    list.add(Book.fromJson(arr.getJSONObject(i)));
+                } catch (Exception ignored) {}
+            }
+        }
+        clearedSnapshotCache = converge(list);
+        return clearedSnapshotCache;
+    }
+
+    private void persistClearedSnapshot() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Book b : clearedSnapshotCache) arr.put(b.toJson());
+            prefs.edit().putString("clearedSnapshot",
+                    arr.toString()).commit();
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * Snapshot the current library (merged with any snapshot
+     * still waiting for books that have not come back yet, so
+     * clearing twice mid-rescan loses nothing), then wipe the
+     * book list. Returns how many records were cleared.
+     * Synchronous commit: a crash right after must not leave a
+     * half-cleared library with no snapshot.
+     */
+    public synchronized int clearLibraryPreservingProgress() {
+        List<Book> current = load();
+        List<Book> merged = new ArrayList<>(loadClearedSnapshot());
+        merged.addAll(current);
+        clearedSnapshotCache = converge(merged);
+        persistClearedSnapshot();
+        prefs.edit().putString("list", "[]").commit();
+        return current.size();
+    }
+
+    /** Merge snapshot progress/shelf back into books that have
+     *  come back into the list being saved, then drop those
+     *  snapshot entries. Books not in the list keep their
+     *  snapshot entry until they return. */
+    private synchronized void reattachClearedSnapshot(
+            List<Book> list) {
+        if (list == null || list.isEmpty()) return;
+        List<Book> snapshot = loadClearedSnapshot();
+        if (snapshot.isEmpty()) return;
+        Map<String, Book> byHash = new HashMap<>();
+        Map<String, Book> byLegacy = new HashMap<>();
+        Map<String, Book> byCloudFile = new HashMap<>();
+        for (Book s : snapshot) {
+            if (!s.hash.isEmpty()) byHash.put(s.hash, s);
+            if (SyncCore.isHashId(s.id)) byHash.put(s.id, s);
+            String legacy = s.toRecord().effectiveLegacyId();
+            if (!legacy.isEmpty()) byLegacy.put(legacy, s);
+            if (!s.cloudFile.isEmpty())
+                byCloudFile.put(s.cloudFile, s);
+        }
+        Set<Book> consumed = new HashSet<>();
+        for (Book b : list) {
+            Book snap = null;
+            if (!b.hash.isEmpty()) snap = byHash.get(b.hash);
+            if (snap == null && SyncCore.isHashId(b.id))
+                snap = byHash.get(b.id);
+            if (snap == null && !b.cloudFile.isEmpty())
+                snap = byCloudFile.get(b.cloudFile);
+            if (snap == null) {
+                String legacy = b.toRecord().effectiveLegacyId();
+                Book cand = byLegacy.get(legacy);
+                // Legacy title+size evidence only, and never when
+                // both sides know different content hashes (same
+                // title+size, different edition).
+                if (cand != null && SyncCore.sameBook(
+                        b.toRecord(), cand.toRecord()))
+                    snap = cand;
+            }
+            if (snap == null || consumed.contains(snap)) continue;
+            consumed.add(snap);
+            String keepUri = !b.uri.isEmpty() ? b.uri : snap.uri;
+            long addedAt = b.addedAt;
+            if (snap.addedAt > 0 && (addedAt == 0
+                    || snap.addedAt < addedAt))
+                addedAt = snap.addedAt;
+            b.applyRecord(SyncCore.restoreClearedSnapshot(
+                    b.toRecord(), snap.toRecord()));
+            b.uri = keepUri;
+            b.addedAt = addedAt;
+        }
+        if (!consumed.isEmpty()) {
+            snapshot.removeAll(consumed);
+            persistClearedSnapshot();
+        }
     }
 
     public synchronized Book find(String id) {
@@ -276,7 +406,8 @@ public class BookStore {
         try {
             SharedPreferences.Editor ed = prefs.edit();
             for (String key : new String[]{
-                    "list", "tombstones", "annotations", "stats"}) {
+                    "list", "tombstones", "annotations", "stats",
+                    "clearedSnapshot"}) {
                 try {
                     String raw = prefs.getString(key, null);
                     if (raw != null) ed.putString(key, raw);
@@ -299,6 +430,7 @@ public class BookStore {
         o.put("size", t.size); o.put("cloudFile", t.cloudFile);
         o.put("shelf", t.shelf);
         o.put("shelfUpdatedAt", t.shelfUpdatedAt);
+        o.put("comicFolder", t.comicFolder);
         o.put("deletedAt", t.deletedAt); o.put("restoredAt", t.restoredAt);
         return o;
     }
@@ -311,6 +443,7 @@ public class BookStore {
         t.size = o.optLong("size"); t.cloudFile = o.optString("cloudFile");
         t.shelf = o.optString("shelf");
         t.shelfUpdatedAt = o.optLong("shelfUpdatedAt");
+        t.comicFolder = o.optBoolean("comicFolder");
         t.deletedAt = o.optLong("deletedAt");
         t.restoredAt = o.optLong("restoredAt");
         return t;
@@ -419,6 +552,9 @@ public class BookStore {
                 // not erase the recorded source folder.
                 if (book.sourceFolder.isEmpty())
                     book.sourceFolder = b.sourceFolder;
+                // A re-open copy without path info must not
+                // lose the comic-folder classification.
+                book.comicFolder |= b.comicFolder;
                 continue;
             }
             kept.add(b);
@@ -449,6 +585,7 @@ public class BookStore {
         o.put("hash", e.hash); o.put("legacyId", e.legacyId);
         o.put("title", e.title); o.put("format", e.format);
         o.put("size", e.size); o.put("shelf", e.shelf);
+        o.put("comicFolder", e.comicFolder);
         o.put("offset", e.offset); o.put("endOffset", e.endOffset);
         o.put("pdfPage", e.pdfPage); o.put("pdfTotal", e.pdfTotal);
         o.put("textLen", e.textLen);
@@ -466,6 +603,7 @@ public class BookStore {
         e.hash = o.optString("hash"); e.legacyId = o.optString("legacyId");
         e.title = o.optString("title"); e.format = o.optString("format");
         e.size = o.optLong("size"); e.shelf = o.optString("shelf");
+        e.comicFolder = o.optBoolean("comicFolder");
         e.offset = o.optInt("offset"); e.endOffset = o.optInt("endOffset");
         e.pdfPage = o.optInt("pdfPage", -1);
         e.pdfTotal = o.optInt("pdfTotal"); e.textLen = o.optInt("textLen");
@@ -514,6 +652,8 @@ public class BookStore {
         o.put("hash", e.hash); o.put("legacyId", e.legacyId);
         o.put("title", e.title); o.put("format", e.format);
         o.put("shelf", e.shelf); o.put("size", e.size);
+        o.put("sourceFolder", e.sourceFolder);
+        o.put("comicFolder", e.comicFolder);
         o.put("seconds", e.seconds);
         return o;
     }
@@ -527,6 +667,8 @@ public class BookStore {
         e.title = o.optString("title");
         e.format = o.optString("format");
         e.shelf = o.optString("shelf");
+        e.sourceFolder = o.optString("sourceFolder");
+        e.comicFolder = o.optBoolean("comicFolder");
         e.size = o.optLong("size");
         e.seconds = o.optLong("seconds");
         return e;
