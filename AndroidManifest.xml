@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kang.watermelonreader"
-    android:versionCode="47"
+    android:versionCode="48"
     android:versionName="1.28">
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <!-- Optional: lets the system-brightness / Settings.System front-light
@@ -11,6 +11,12 @@
     <!-- Daily update check against GitHub releases (no other
          network use; cloud sync goes through SAF folders). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Close immediately: a foreground service writes pending
+         reading progress to the cloud in the background, and a
+         persisted job retries it across process death/reboot. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Let the sync setup check whether the cloud apps are installed. -->
     <queries>
         <package android:name="com.google.android.apps.docs" />
@@ -35,5 +41,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".CloseSyncService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <service
+            android:name=".CloseSyncJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

@@ -266,6 +266,26 @@ public class BookStore {
         return null;
     }
 
+    /** Force all queued apply() writes (book list, tombstones,
+     *  annotations, stats) to disk before the activity finishes
+     *  immediately on close. Re-putting the current raw values
+     *  makes the commit write the whole preferences file
+     *  synchronously, so progress cannot be lost if the
+     *  process is killed right after closing. */
+    public synchronized void commitPending() {
+        try {
+            SharedPreferences.Editor ed = prefs.edit();
+            for (String key : new String[]{
+                    "list", "tombstones", "annotations", "stats"}) {
+                try {
+                    String raw = prefs.getString(key, null);
+                    if (raw != null) ed.putString(key, raw);
+                } catch (ClassCastException ignored) {}
+            }
+            ed.commit();
+        } catch (Exception ignored) {}
+    }
+
     // ---------- deletion tombstones ----------
     // Persisted separately from the book list so a deleted book
     // stays deleted across restarts, original-library scans and

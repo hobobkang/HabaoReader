@@ -486,6 +486,12 @@ public class MainActivity extends Activity {
                         .postDelayed(this::markStartupStable, 120000L);
             }
             scheduleAutoSync();
+            // A close-time write still owed from last time:
+            // the opening full sync above retries it; this persisted
+            // job is the backup if that sync fails or the app
+            // is closed again before it finishes.
+            if (sync.isPendingCloseSync())
+                CloseSyncScheduler.schedule(this, 60_000L);
             maybeCheckForUpdate();
             if (CrashLog.hasUnacknowledgedCrash(this))
                 showCrashNoticeDialog();
@@ -1636,7 +1642,7 @@ public class MainActivity extends Activity {
         syncBtn.setOnClickListener(v -> runSyncUser());
         registerManualSyncButton(syncBtn);
         Button exitBtn = headerButton("關閉軟體");
-        exitBtn.setOnClickListener(v -> confirmExit());
+        exitBtn.setOnClickListener(v -> exitApp());
         fitSingleLine(openBtn, 15);
         fitSingleLine(statsBtn, 15);
         fitSingleLine(settingsBtn, 15);
@@ -4943,48 +4949,54 @@ public class MainActivity extends Activity {
         runSync(null);
     }
 
-    private void confirmExit() {
-        new AlertDialog.Builder(this)
-                .setTitle("關閉哈寶寶閱讀器？")
-                .setMessage("閱讀進度會先保存"
-                        + (sync.getFolderUri() != null
-                                ? "，有變更才把進度寫到雲端"
-                                + "（書籍檔同步留待開啟或手動同步）" : "")
-                        + "，然後關閉軟體。")
-                .setPositiveButton("關閉軟體", (d, w) -> exitApp())
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
+    /** Close immediately (Kang: waiting on every close was
+     *  annoying): no confirmation dialog, no waiting for the
+     *  cloud. Local progress/stats/settings are committed to
+     *  disk first; if progress changed since the last cloud
+     *  write, a durable pending marker is committed, the
+     *  foreground service writes the progress file in the
+     *  background, a persisted job retries on failure, and
+     *  the full sync on next open retries anything still owed.
+     *  Book-file sync remains open/manual/auto only. */
     private void exitApp() {
         if (exiting) return;
         exiting = true;
         stopTts(false);
         CrashLog.markStable(this); // deliberate exit = clean
         autoSyncHandler.removeCallbacks(autoSyncTask);
+        statsHandler.removeCallbacks(statsTick);
+        flushStats();
         saveProgress();
         saveSettings();
-        if (sync.getFolderUri() == null
-                || !sync.hasPendingProgressChanges()) {
-            // No cloud folder, or progress/bookmarks unchanged
-            // since the last cloud write: close immediately,
-            // no cloud access at all.
-            finishAndRemoveTask();
-            return;
+        store.commitPending();
+        boolean queue = false;
+        try {
+            queue = SyncCore.shouldQueueCloseSync(
+                    sync.getFolderUri() != null,
+                    sync.hasPendingProgressChanges(),
+                    sync.isPendingCloseSync());
+        } catch (Exception ignored) {
+            // If the pending check itself failed but a cloud
+            // folder exists, queue anyway: the background
+            // writer re-checks the fingerprint and no-ops
+            // when nothing actually changed.
+            queue = sync.getFolderUri() != null;
         }
-        toast("保存進度到雲端後關閉…");
-        // Incremental close-sync only: write this device's
-        // progress file (no library scan, no cloud listing,
-        // no book transfer — full sync runs on next open /
-        // manual). Still bounded so a hung cloud provider
-        // cannot block exiting forever; local progress is
-        // already saved and the next full sync rewrites it.
-        final android.os.Handler handler = new android.os.Handler(getMainLooper());
-        handler.postDelayed(() -> { if (!isFinishing()) finishAndRemoveTask(); }, 20000);
-        new Thread(() -> {
-            try { sync.syncProgressOnly(); } catch (Exception ignored) {}
-            runOnUiThread(() -> { if (!isFinishing()) finishAndRemoveTask(); });
-        }).start();
+        if (queue) {
+            sync.markPendingCloseSync();
+            boolean started = CloseSyncService.start(this);
+            // Watchdog/retry layer even when the foreground
+            // service started: if the process is killed before
+            // it writes, the persisted job still runs. It is
+            // cancelled on success and no-ops if it fires late.
+            CloseSyncScheduler.schedule(this,
+                    started ? 60_000L : 0L);
+        } else {
+            // Flush settings apply() writes too.
+            settings.edit().putLong("lastExitAt",
+                    System.currentTimeMillis()).commit();
+        }
+        finishAndRemoveTask();
     }
 
     private void saveProgress() {
@@ -6940,7 +6952,7 @@ public class MainActivity extends Activity {
             else closeBookToLibrary();
         });
         Button headerExit = headerButton("關閉軟體");
-        headerExit.setOnClickListener(v -> confirmExit());
+        headerExit.setOnClickListener(v -> exitApp());
         float widthDp = getResources().getDisplayMetrics().widthPixels
                 / getResources().getDisplayMetrics().density;
         if (widthDp >= 600) {

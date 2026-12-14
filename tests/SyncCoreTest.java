@@ -1043,6 +1043,24 @@ public class SyncCoreTest {
                 Arrays.asList(), Arrays.asList())),
                 "close-sync fingerprint is order-independent");
 
+        // --- Immediate close + background write queue/retry:
+        check(SyncCore.shouldQueueCloseSync(true, true, false),
+                "close with pending changes queues background write");
+        check(SyncCore.shouldQueueCloseSync(true, false, true),
+                "leftover pending marker queues background write");
+        check(!SyncCore.shouldQueueCloseSync(true, false, false),
+                "close with no changes queues nothing");
+        check(!SyncCore.shouldQueueCloseSync(false, true, true),
+                "no cloud folder queues nothing");
+        check(SyncCore.closeSyncNeedsRetry(false, true),
+                "failed write with pending change retries");
+        check(SyncCore.closeSyncNeedsRetry(true, true),
+                "newer change during write still retries");
+        check(!SyncCore.closeSyncNeedsRetry(true, false),
+                "successful write with nothing pending is settled");
+        check(!SyncCore.closeSyncNeedsRetry(false, false),
+                "nothing pending needs no retry");
+
         System.out.println("ALL TESTS PASSED");
     }
 }

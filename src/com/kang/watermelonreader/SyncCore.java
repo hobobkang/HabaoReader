@@ -470,6 +470,26 @@ public final class SyncCore {
         return CLOSE_SYNC_WRITE;
     }
 
+    /** Queue background close-sync only when a cloud folder is
+     *  configured and either the current state differs from the
+     *  last cloud write or an earlier close left a pending
+     *  marker (its write may have been interrupted). */
+    public static boolean shouldQueueCloseSync(boolean hasFolder,
+            boolean pendingChanges, boolean pendingMarker) {
+        return hasFolder && (pendingChanges || pendingMarker);
+    }
+
+    /** A close-sync attempt is settled only when no progress
+     *  change remains unwritten afterwards. A nominally failed
+     *  attempt that nevertheless left nothing pending (for
+     *  example the folder was cleared) needs no retry; a
+     *  nominally successful write followed by a newer local
+     *  change still does. */
+    public static boolean closeSyncNeedsRetry(boolean resultOk,
+            boolean pendingAfter) {
+        return pendingAfter;
+    }
+
     /**
      * Migrate a record to content-hash identity. The previous id is kept
      * as legacyId (unless it already was the hash) so old cloud entries

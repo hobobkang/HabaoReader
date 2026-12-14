@@ -59,6 +59,13 @@ public class SyncManager {
     public static final String BOOKS_DIR = "books";
     private static final String FALLBACK_PREFIX = "books__";
 
+    /** Process-wide: MainActivity, the close-sync foreground
+     *  service and the retry job each own a SyncManager, but
+     *  their cloud writes must never interleave (a stale
+     *  progress-only snapshot must not land after a newer
+     *  full-sync write). */
+    private static final Object SYNC_LOCK = new Object();
+
     private final Context ctx;
     private final BookStore store;
     private final SharedPreferences prefs;
@@ -146,7 +153,8 @@ public class SyncManager {
                 .remove("lastWrittenProgressFolder")
                 .remove("ownProgressDocId")
                 .remove("ownProgressFolder")
-                .remove("ownProgressFileName").apply();
+                .remove("ownProgressFileName")
+                .remove("pendingCloseSyncAt").commit();
     }
 
     public String getLastStatus() {
@@ -198,7 +206,9 @@ public class SyncManager {
                 .remove("ownProgressDocId")
                 .remove("ownProgressFolder")
                 .remove("ownProgressFileName")
-                .putString("lastSyncStatus", "尚未設定雲端同步").apply();
+                .remove("pendingCloseSyncAt")
+                .putString("lastSyncStatus", "尚未設定雲端同步").commit();
+        CloseSyncScheduler.cancel(ctx);
     }
 
     // ---------- local directories (v1.8 split; original = multi-path) ----------
@@ -1424,7 +1434,47 @@ public class SyncManager {
                       tree == null ? "" : tree.toString())
               .putString("ownProgressFileName",
                       ownProgressFileName());
-        ed.apply();
+        // Commit, not apply: the close-sync service may be
+        // killed right after a successful write, and losing
+        // the baseline would only cause a harmless rewrite,
+        // but losing it together with the pending-marker
+        // clear could strand the marker. Once per sync, the
+        // synchronous write is cheap.
+        ed.commit();
+    }
+
+    /** Durable "a close-time progress write is still owed"
+     *  marker. Set (committed) before the activity finishes,
+     *  cleared only once no unwritten progress change remains
+     *  after a progress-only or full sync. Survives process
+     *  death and reboot; force-stop cancels the retry job,
+     *  but the marker plus next-open full sync still retries. */
+    public void markPendingCloseSync() {
+        prefs.edit().putLong("pendingCloseSyncAt",
+                System.currentTimeMillis()).commit();
+    }
+
+    public boolean isPendingCloseSync() {
+        try {
+            return prefs.getLong("pendingCloseSyncAt", 0) > 0;
+        } catch (ClassCastException e) {
+            return false;
+        }
+    }
+
+    public void clearPendingCloseSync() {
+        if (isPendingCloseSync())
+            prefs.edit().remove("pendingCloseSyncAt").commit();
+    }
+
+    /** After any sync attempt, drop the pending marker when
+     *  nothing remains unwritten. Never clears it while a
+     *  newer local change is still owed to the cloud. */
+    private void clearPendingIfSettled() {
+        try {
+            if (!hasPendingProgressChanges())
+                clearPendingCloseSync();
+        } catch (Exception ignored) {}
     }
 
     /** True when closing should write the progress file:
@@ -1500,7 +1550,16 @@ public class SyncManager {
      * stale record here cannot overwrite their newer one.
      * Blocking; call from a background thread.
      */
-    public synchronized Result syncProgressOnly() {
+    public Result syncProgressOnly() {
+        Result result;
+        synchronized (SYNC_LOCK) {
+            result = syncProgressOnlyLocked();
+        }
+        clearPendingIfSettled();
+        return result;
+    }
+
+    private Result syncProgressOnlyLocked() {
         Result result = new Result();
         long startedAt = System.currentTimeMillis();
         Uri tree = getFolderUri();
@@ -1600,8 +1659,22 @@ public class SyncManager {
         }
     }
 
-    /** Blocking; call from a background thread. */
-    public synchronized Result syncNow(ProgressListener progress) {
+    /** Blocking; call from a background thread. Serialized
+     *  process-wide with the close-sync service/job so a
+     *  reopened app's full sync and a still-running background
+     *  progress write cannot interleave. A settled full sync
+     *  also clears any pending close-sync marker (next-open
+     * retry path). */
+    public Result syncNow(ProgressListener progress) {
+        Result result;
+        synchronized (SYNC_LOCK) {
+            result = syncNowLocked(progress);
+        }
+        clearPendingIfSettled();
+        return result;
+    }
+
+    private Result syncNowLocked(ProgressListener progress) {
         Result result = new Result();
         final boolean excludeComics = isComicNoSync();
         Uri tree = getFolderUri();
