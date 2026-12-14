@@ -22,8 +22,9 @@ import java.util.TreeMap;
  * "same key -> max seconds" and re-exporting the union in every
  * device's progress file can never double-count. Entries ride in
  * the progress JSON as "stats"; older versions ignore the field.
- * Comic-shelf entries obey 漫畫完全不同步 exactly like comic
- * progress/bookmarks (filtered by the caller on write and read).
+ * Comic-shelf entries sync even under 漫畫完全不同步
+ * (Kang): only the seconds travel across devices, while comic
+ * files/progress/bookmarks stay local.
  */
 public class ReadingStats {
 

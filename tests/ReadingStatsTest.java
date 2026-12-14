@@ -45,7 +45,7 @@ public class ReadingStatsTest {
                 .filterShelf(list, "comic")) == 180,
                 "comic shelf incl. manual override");
         check(ReadingStats.isComic(list.get(list.size() - 1)),
-                "isComic for no-sync filter");
+                "isComic shelf classification");
         // Week / streak / last7 (2026-12-14 is a Monday).
         check(ReadingStats.weekStart("2026-12-14")
                 .equals("2026-12-14"), "week starts Monday");

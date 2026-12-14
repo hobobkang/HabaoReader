@@ -680,7 +680,8 @@ public class MainActivity extends Activity {
         refreshSyncViews();
         toast(on
                 ? "已開啟漫畫完全不同步：漫畫不進雲端進度、不上傳、"
-                + "不下載，刪除也不傳；雲端舊漫畫保留不自動刪除"
+                + "不下載，刪除也不傳（閱讀統計時間仍同步）；"
+                + "雲端舊漫畫保留不自動刪除"
                 : "已關閉漫畫完全不同步：漫畫恢復照常同步");
     }
 
@@ -1209,7 +1210,7 @@ public class MainActivity extends Activity {
             }
             TextView note = label(
                     "5 分鐘沒翻頁自動暫停計時；統計會隨進度同步"
-                    + "到其他裝置（漫畫完全不同步開啟時漫畫不傳）",
+                    + "到其他裝置（漫畫完全不同步時漫畫統計仍同步）",
                     12);
             note.setPadding(0, dp(12), 0, 0);
             root.addView(note);
@@ -2872,7 +2873,8 @@ public class MainActivity extends Activity {
         refreshComicNoSyncButtons();
         root.addView(label("開啟後，漫畫櫃的書完全不同步：不寫入雲端"
                 + "進度、不上傳檔案、不下載雲端漫畫，刪除與書籤"
-                + "也不傳到其他裝置（本機進度照常保留）。已在"
+                + "也不傳到其他裝置（本機進度照常保留；閱讀統計"
+                + "時間仍跨裝置同步）。已在"
                 + "雲端的舊漫畫不會自動刪除，要刪請到雲端資料夾"
                 + "手動刪除。關閉後漫畫恢復照常同步。", 14));
         // No progress strip here: feedback lives in the always-visible

@@ -185,7 +185,9 @@ public class SyncManager {
     /** 漫畫完全不同步 (Kang): when on, comic-shelf books take
      *  no part in sync — not written to the cloud progress
      *  file, never uploaded or downloaded, and comic deletion
-     *  tombstones/bookmarks do not propagate. Comics already
+     *  tombstones/bookmarks do not propagate. Exception
+     *  (Kang): reading-stats seconds still sync across
+     *  devices, so total reading time stays complete. Comics already
      *  in the cloud are left untouched (never auto-deleted).
      *  Default off = sync everything as before. Per-device
      *  setting; local comic records/progress are kept, so
@@ -1388,11 +1390,10 @@ public class SyncManager {
             if (!excludeComics
                     || !SyncCore.isComicAnnotation(e, records))
                 ws.annotations.add(e);
-        // Reading stats ride along; comic-shelf entries obey
-        // 漫畫完全不同步 like comic progress/bookmarks.
-        for (ReadingStats.Entry e : store.loadStats())
-            if (!excludeComics || !ReadingStats.isComic(e))
-                ws.stats.add(e);
+        // Reading stats ride along. Comic stats sync even
+        // under 漫畫完全不同步 (Kang): only the seconds
+        // travel, comic files/progress/bookmarks stay local.
+        ws.stats.addAll(store.loadStats());
         List<SyncCore.Record> writeRecords = new ArrayList<>();
         for (BookStore.Book b : ws.books) writeRecords.add(b.toRecord());
         ws.fingerprint = SyncCore.progressStateFingerprint(
@@ -1979,12 +1980,10 @@ public class SyncManager {
                     Annotations.merge(allAnnotations);
             // Reading stats: union merge, same device+date+book
             // keeps max seconds (no double count). Comic stats
-            // are not imported while 漫畫完全不同步 is on.
+            // import even under 漫畫完全不同步 (Kang).
             List<ReadingStats.Entry> allStats =
                     new ArrayList<>(store.loadStats());
-            for (ReadingStats.Entry e : remoteStats)
-                if (!excludeComics || !ReadingStats.isComic(e))
-                    allStats.add(e);
+            allStats.addAll(remoteStats);
             List<ReadingStats.Entry> mergedStats =
                     ReadingStats.merge(allStats);
             SyncCore.Plan plan = SyncCore.plan(
@@ -1996,7 +1995,8 @@ public class SyncManager {
                         "漫畫完全不同步已開啟：漫畫櫃 "
                         + plan.excludedComics
                         + " 本未同步（不寫入進度檔、不上傳、"
-                        + "不下載、刪除不傳）；已在雲端的舊漫畫"
+                        + "不下載、刪除不傳；閱讀統計時間仍同步）；"
+                        + "已在雲端的舊漫畫"
                         + "保留不自動刪除");
             result.deleted = plan.deletedTitles.size();
             result.deletedTitles.addAll(plan.deletedTitles);
@@ -2326,11 +2326,9 @@ public class SyncManager {
                                     || !SyncCore.isComicAnnotation(
                                             e, freshKnown))
                                 freshAnnotations.add(e);
-                        for (ReadingStats.Entry e
-                                : statsOf(freshRoot))
-                            if (!excludeComics
-                                    || !ReadingStats.isComic(e))
-                                freshStats.add(e);
+                        // Comic stats included even under
+                        // 漫畫完全不同步 (Kang).
+                        freshStats.addAll(statsOf(freshRoot));
                     }
                     mergedTombstones =
                             SyncCore.mergeTombstones(freshTombs);
@@ -2439,10 +2437,11 @@ public class SyncManager {
                 if (!excludeComics || !SyncCore.isComicAnnotation(
                         e, knownForAnnotations))
                     writeAnnotations.add(e);
-            List<ReadingStats.Entry> writeStats = new ArrayList<>();
-            for (ReadingStats.Entry e : mergedStats)
-                if (!excludeComics || !ReadingStats.isComic(e))
-                    writeStats.add(e);
+            // Stats write-back includes comics even under
+            // 漫畫完全不同步 (Kang); tombstones/annotations
+            // above stay filtered.
+            List<ReadingStats.Entry> writeStats =
+                    new ArrayList<>(mergedStats);
             boolean hasEffectiveTombstone = false;
             for (SyncCore.Tombstone t : writeTombstones)
                 if (t.isDeleted()) hasEffectiveTombstone = true;
