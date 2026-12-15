@@ -104,9 +104,14 @@ public class MainActivity extends Activity {
     // Bookshelf sort (LibrarySort): 最近閱讀/書名/加入時間/進度,
     // one choice shared by all shelves. Persisted.
     private int librarySort;
-    // Comic shelf second level: series key being browsed,
-    // null = series list (first level).
-    private String comicSeriesKey;
+    // Series second level (any shelf): key of the series
+    // being browsed ("book:<folder>" / "comic:<key>"), null
+    // = first level. Session only, never persisted.
+    private String librarySeriesKey;
+    // Book series on the 書籍/全部 shelves (Kang): books from
+    // the same folder merge into one series cell. Default on;
+    // the comic shelf always groups and ignores this.
+    private boolean bookSeriesEnabled = true;
     // Library search query (session only; empty = show all).
     private String libraryQuery = "";
     // Update check (GitHub latest release, at most once a
@@ -479,6 +484,7 @@ public class MainActivity extends Activity {
                 safeInt("libraryShelf", 0)));
         librarySort = LibrarySort.clamp(
                 safeInt("librarySort", LibrarySort.RECENT));
+        bookSeriesEnabled = safeBool("bookSeriesEnabled", true);
         floatBtnXFrac = safeFloat("floatBtnXFrac", -1f);
         floatBtnYFrac = safeFloat("floatBtnYFrac", -1f);
         autoSync = safeBool("autoSync", false);
@@ -938,6 +944,7 @@ public class MainActivity extends Activity {
                 .putBoolean("libraryCoverMode", libraryCoverMode)
                 .putInt("libraryShelf", libraryShelf)
                 .putInt("librarySort", librarySort)
+                .putBoolean("bookSeriesEnabled", bookSeriesEnabled)
                 .putFloat("floatBtnXFrac", floatBtnXFrac)
                 .putFloat("floatBtnYFrac", floatBtnYFrac)
                 .apply();
@@ -1556,7 +1563,7 @@ public class MainActivity extends Activity {
             sb.setOnClickListener(v -> {
                 if (libraryShelf == shelfIdx) return;
                 libraryShelf = shelfIdx;
-                comicSeriesKey = null;
+                librarySeriesKey = null;
                 saveSettings();
                 showLibrary();
             });
@@ -1579,7 +1586,7 @@ public class MainActivity extends Activity {
                 android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         Runnable doLibrarySearch = () -> {
             libraryQuery = searchInput.getText().toString().trim();
-            comicSeriesKey = null;
+            librarySeriesKey = null;
             showLibrary();
         };
         searchInput.setOnEditorActionListener((v, actionId, ev) -> {
@@ -1604,9 +1611,15 @@ public class MainActivity extends Activity {
             root.addView(label("搜尋「" + libraryQuery
                     + "」的結果（點清除看全部）", 14));
 
-        root.addView(label(libraryShelf == 2
-                && comicSeriesKey != null
-                ? "漫畫" : LibrarySort.NAMES[librarySort], 20));
+        // Inside a series (second level) the heading names
+        // the shelf; the series name itself is shown above
+        // its books by the shelf builders.
+        boolean inSeriesLevel = librarySeriesKey != null
+                && (libraryShelf == 2 || bookSeriesEnabled);
+        root.addView(label(inSeriesLevel
+                ? (libraryShelf == 2 ? "漫畫"
+                        : libraryShelf == 1 ? "書籍" : "全部")
+                : LibrarySort.NAMES[librarySort], 20));
         // Display mode switch (v1.10): option buttons, ○/● convention.
         Button textModeBtn = bigButton("");
         Button coverModeBtn = bigButton("");
@@ -1631,9 +1644,9 @@ public class MainActivity extends Activity {
         // roomy button; tapping opens the four choices. The old
         // label + four option buttons on one row clipped text
         // (最近閱讀/加入時間) on phone-width screens. Choice is
-        // persisted and shared by all shelves. Hidden in the
-        // comic episode level, which stays in episode order.
-        if (!(libraryShelf == 2 && comicSeriesKey != null)) {
+        // persisted and shared by all shelves. Hidden inside
+        // a series, which stays in episode/natural order.
+        if (!inSeriesLevel) {
             Button sortBtn = bigButton("排序方式："
                     + LibrarySort.NAMES[librarySort] + "  ▾");
             sortBtn.setGravity(Gravity.LEFT
@@ -1688,6 +1701,11 @@ public class MainActivity extends Activity {
                             : "這個書櫃目前沒有書。", 16));
         } else if (libraryShelf == 2) {
             buildComicShelf(root, books);
+        } else if (bookSeriesEnabled) {
+            // 書籍櫃, and 全部 (books as folder series, comics
+            // keep their own series grouping — never merged
+            // into a book series or shown twice).
+            buildBookShelf(root, books, libraryShelf == 0);
         } else {
             buildLibraryItems(root, bookItems(books));
         }
@@ -1860,6 +1878,55 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** One series cell/row: tap enters the series, long-press
+     *  multi-selects the whole series (existing behaviour). */
+    private LibraryItem seriesItem(ComicSeries.Series s,
+                                   BookStore.Book cover,
+                                   String meta) {
+        LibraryItem it = new LibraryItem();
+        it.coverBook = cover;
+        it.books.addAll(s.books);
+        it.title = s.name;
+        it.meta = meta;
+        final String key = s.key;
+        it.click = () -> {
+            librarySeriesKey = key;
+            showLibrary();
+        };
+        it.longClick = v -> enterSelectMode(it);
+        return it;
+    }
+
+    /** Second level shared by comic and book series: back
+     *  button, series name + count, then its books in series
+     *  order. Returns true when a series is being browsed. */
+    private boolean buildSeriesLevel(LinearLayout root,
+            List<ComicSeries.Series> series) {
+        if (librarySeriesKey == null) return false;
+        ComicSeries.Series current = null;
+        for (ComicSeries.Series s : series)
+            if (s.key.equals(librarySeriesKey)) current = s;
+        if (current == null) {
+            // Series gone (deleted / filtered out): fall back
+            // to the first level instead of a dead end.
+            librarySeriesKey = null;
+            return false;
+        }
+        Button back = bigButton("← 返回系列列表");
+        back.setOnClickListener(v -> {
+            librarySeriesKey = null;
+            showLibrary();
+        });
+        root.addView(back);
+        root.addView(label(current.name + "（共"
+                + current.books.size()
+                + (current.key.startsWith("book:") ? "本" : "集")
+                + "）", 18));
+        libraryVisibleBooks = current.books;
+        buildLibraryItems(root, bookItems(current.books));
+        return true;
+    }
+
     /** Comic shelf, two levels (Kang): series first (grouped by
      *  ComicSeries, cover = first episode, 共N集), tap a series
      *  for its episodes in episode order; single-book series
@@ -1868,45 +1935,78 @@ public class MainActivity extends Activity {
     private void buildComicShelf(LinearLayout root,
                                  List<BookStore.Book> books) {
         List<ComicSeries.Series> series = ComicSeries.group(books);
+        for (ComicSeries.Series s : series)
+            s.key = "comic:" + s.key;
         // Series level follows the shelf sort; episodes inside
         // each series stay in episode order (group()).
         LibrarySort.sortSeries(series, librarySort);
-        ComicSeries.Series current = null;
-        if (comicSeriesKey != null) {
-            for (ComicSeries.Series s : series)
-                if (s.key.equals(comicSeriesKey)) current = s;
-            if (current == null) comicSeriesKey = null;
-        }
-        if (current != null) {
-            Button back = bigButton("← 返回系列列表");
-            back.setOnClickListener(v -> {
-                comicSeriesKey = null;
-                showLibrary();
-            });
-            root.addView(back);
-            root.addView(label(current.name + "（共"
-                    + current.books.size() + "集）", 18));
-            libraryVisibleBooks = current.books;
-            buildLibraryItems(root, bookItems(current.books));
-            return;
-        }
+        if (buildSeriesLevel(root, series)) return;
         List<LibraryItem> items = new ArrayList<>();
         for (ComicSeries.Series s : series) {
             if (s.books.size() == 1) {
                 items.addAll(bookItems(s.books));
                 continue;
             }
-            LibraryItem it = new LibraryItem();
-            it.coverBook = s.coverBook();
-            it.books.addAll(s.books);
-            it.title = s.name;
-            it.meta = "共" + s.books.size() + "集";
-            it.click = () -> {
-                comicSeriesKey = s.key;
-                showLibrary();
-            };
-            it.longClick = v -> enterSelectMode(it);
-            items.add(it);
+            items.add(seriesItem(s, s.coverBook(),
+                    "共" + s.books.size() + "集"));
+        }
+        buildLibraryItems(root, items);
+    }
+
+    /** Book shelf / 全部 with book series on (Kang): books
+     *  from the same folder merge into one series cell
+     *  (BookSeries, cover = most recently read book, 共N本),
+     *  tap for the books in natural/episode order; a lone
+     *  book shows as itself. On 全部, comics keep their own
+     *  ComicSeries grouping beside the book series — a book
+     *  and a comic are never merged into one series, and
+     *  nothing is shown twice. Search already filtered the
+     *  book list, so a series with one match shows that
+     *  book directly. */
+    private void buildBookShelf(LinearLayout root,
+                                List<BookStore.Book> books,
+                                boolean includeComics) {
+        List<BookStore.Book> bookShelf = new ArrayList<>();
+        List<BookStore.Book> comicShelf = new ArrayList<>();
+        for (BookStore.Book b : books) {
+            if (includeComics && BookFormats.SHELF_COMIC.equals(
+                    BookFormats.shelfOf(b.format, b.shelf,
+                            b.comicFolder)))
+                comicShelf.add(b);
+            else bookShelf.add(b);
+        }
+        List<ComicSeries.Series> series =
+                new ArrayList<>(BookSeries.group(bookShelf));
+        if (includeComics) {
+            for (ComicSeries.Series s
+                    : ComicSeries.group(comicShelf)) {
+                s.key = "comic:" + s.key;
+                series.add(s);
+            }
+        }
+        // One sort across series and singles alike; inside a
+        // series the order stays episode/natural (group()).
+        LibrarySort.sortSeries(series, librarySort);
+        if (buildSeriesLevel(root, series)) return;
+        List<LibraryItem> items = new ArrayList<>();
+        for (ComicSeries.Series s : series) {
+            if (s.books.size() == 1) {
+                items.addAll(bookItems(s.books));
+                continue;
+            }
+            if (s.key.startsWith("book:")) {
+                String meta = "共" + s.books.size() + "本";
+                BookStore.Book recent = BookSeries.recentBook(s);
+                if (recent != null)
+                    meta += "・最近一本 " + String.format(
+                            Locale.TAIWAN, "%.0f%%",
+                            recent.percent() * 100);
+                items.add(seriesItem(s,
+                        BookSeries.coverBook(s), meta));
+            } else {
+                items.add(seriesItem(s, s.coverBook(),
+                        "共" + s.books.size() + "集"));
+            }
         }
         buildLibraryItems(root, items);
     }
@@ -2297,7 +2397,7 @@ public class MainActivity extends Activity {
         store.save(list);
         librarySelectMode = false;
         selectedBookKeys.clear();
-        if (libraryShelf == 2) comicSeriesKey = null;
+        librarySeriesKey = null;
         toast(sync.isComicNoSync()
                 ? "已刪除 " + selected.size()
                 + " 本（漫畫完全不同步開啟中，漫畫的刪除"
@@ -5591,8 +5691,8 @@ public class MainActivity extends Activity {
             showLibrary();
         } else if (librarySelectMode) {
             exitSelectMode();
-        } else if (libraryShelf == 2 && comicSeriesKey != null) {
-            comicSeriesKey = null;
+        } else if (librarySeriesKey != null) {
+            librarySeriesKey = null;
             showLibrary();
         } else {
             super.onBackPressed();
@@ -8358,6 +8458,37 @@ public class MainActivity extends Activity {
             root.addView(label(splitNote, 14));
             root.addView(label("漫畫以頁碼記錄進度並跨裝置同步；"
                     + "點擊區域、音量鍵、進度條跳頁都可翻頁。雙指縮放、放大後單指拖動、雙擊還原。", 14));
+        }
+
+        // Still section 3: book series on the shelf (Kang).
+        // Default on; turning it off restores the flat book
+        // list. The comic shelf always groups either way.
+        {
+            addSubHeader(root, "書櫃");
+            root.addView(label("同資料夾的書排成系列（書籍櫃與全部）", 15));
+            final Button seriesOffBtn = bigButton("");
+            final Button seriesOnBtn = bigButton("");
+            Runnable refreshBookSeries = () -> {
+                styleOptionButton(seriesOffBtn,
+                        !bookSeriesEnabled, "關閉");
+                styleOptionButton(seriesOnBtn,
+                        bookSeriesEnabled, "開啟");
+            };
+            refreshBookSeries.run();
+            View.OnClickListener seriesClick = v -> {
+                boolean on = v == seriesOnBtn;
+                if (on == bookSeriesEnabled) return;
+                bookSeriesEnabled = on;
+                if (!on) librarySeriesKey = null;
+                saveSettings();
+                refreshBookSeries.run();
+            };
+            seriesOffBtn.setOnClickListener(seriesClick);
+            seriesOnBtn.setOnClickListener(seriesClick);
+            root.addView(row(seriesOffBtn, seriesOnBtn));
+            root.addView(label("放在同一個資料夾的書會合併成一個"
+                    + "系列，點進去看各本；只有一本的照原樣顯示。"
+                    + "漫畫櫃不受影響。", 14));
         }
 
         // Section 4: local directories (v1.8 original library vs local

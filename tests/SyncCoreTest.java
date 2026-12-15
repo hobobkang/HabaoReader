@@ -1247,6 +1247,140 @@ public class SyncCoreTest {
                         SyncCore.booksDirRank("books (copy)"),
                 "books dir rank: exact first, then suffix order");
 
+        // ---- duplicate same-name files inside books/ ----
+        // Kang 2026-12-15: every book twice under identical name.
+        SyncCore.DuplicatePlan dup1 = SyncCore.planDuplicateCleanup(
+                Arrays.asList("1骸骨之城__cf7a3b577c47.epub",
+                        "1骸骨之城__cf7a3b577c47.epub",
+                        "2灰燼之城__d6f51327d1fc.epub"),
+                Arrays.asList(1000L, 1000L, 2000L));
+        check(dup1.deleteIndices.equals(Arrays.asList(1))
+                && dup1.keptDifferentSize.isEmpty(),
+                "dup files: same name+size keeps first, deletes rest");
+        SyncCore.DuplicatePlan dup3 = SyncCore.planDuplicateCleanup(
+                Arrays.asList("a__0123456789ab.epub",
+                        "a__0123456789ab.epub",
+                        "a__0123456789ab.epub"),
+                Arrays.asList(500L, 500L, 500L));
+        check(dup3.deleteIndices.equals(Arrays.asList(1, 2)),
+                "dup files: three copies delete two");
+        SyncCore.DuplicatePlan dupDiff =
+                SyncCore.planDuplicateCleanup(
+                        Arrays.asList("a__0123456789ab.epub",
+                                "a__0123456789ab.epub"),
+                        Arrays.asList(500L, 600L));
+        check(dupDiff.deleteIndices.isEmpty()
+                && dupDiff.keptDifferentSize.size() == 1,
+                "dup files: different size keeps both");
+        SyncCore.DuplicatePlan dupUnknown =
+                SyncCore.planDuplicateCleanup(
+                        Arrays.asList("a__0123456789ab.epub",
+                                "a__0123456789ab.epub"),
+                        Arrays.asList(0L, 0L));
+        check(dupUnknown.deleteIndices.isEmpty()
+                && dupUnknown.keptDifferentSize.size() == 1,
+                "dup files: unknown size keeps both");
+        SyncCore.DuplicatePlan dupSingle =
+                SyncCore.planDuplicateCleanup(
+                        Arrays.asList("a__0123456789ab.epub",
+                                "b__0123456789ac.epub"),
+                        Arrays.asList(500L, 500L));
+        check(dupSingle.deleteIndices.isEmpty()
+                && dupSingle.keptDifferentSize.isEmpty(),
+                "dup files: single copies untouched");
+        SyncCore.DuplicatePlan dupProgress =
+                SyncCore.planDuplicateCleanup(
+                        Arrays.asList("habao-progress-abcd1234.json",
+                                "habao-progress-abcd1234.json",
+                                "watermelon-progress-abcd1234.json",
+                                "watermelon-progress-abcd1234.json",
+                                "x__0123456789ab.epub.habao-uploading-zz",
+                                "x__0123456789ab.epub.habao-uploading-zz"),
+                        Arrays.asList(100L, 100L, 100L, 100L,
+                                100L, 100L));
+        check(dupProgress.deleteIndices.isEmpty()
+                && dupProgress.keptDifferentSize.isEmpty(),
+                "dup files: progress and temp files untouched");
+
+        // ---- cloud comic cleanup under 漫畫完全不同步 ----
+        // Kang 2026-12-15: remove mistakenly-synced comics from
+        // cloud books/, narrowly: original-library comic only.
+        SyncCore.Record comic = new SyncCore.Record();
+        comic.title = "JOJO第18卷"; comic.format = "cbz";
+        comic.size = 5000; comic.hasLocalFile = true;
+        comic.hash = "aaaa1111bbbb" + "0".repeat(52);
+        comic.id = comic.hash; comic.comicFolder = true;
+        SyncCore.Record book = new SyncCore.Record();
+        book.title = "小說"; book.format = "epub";
+        book.size = 3000; book.hasLocalFile = true;
+        book.hash = "cccc2222dddd" + "0".repeat(52);
+        book.id = book.hash;
+        List<String> cloudNames2 = Arrays.asList(
+                "JOJO第18卷__aaaa1111bbbb.cbz",       // 0 comic: delete
+                "小說__cccc2222dddd.epub",            // 1 book: keep
+                "未知漫畫__eeee3333ffff.cbz",          // 2 unknown: keep
+                "habao-progress-abcd1234.json",        // 3 progress: keep
+                "JOJO第18卷__aaaa1111bbbb.cbz",       // 4 dup copy: delete
+                "JOJO第18卷__aaaa1111bbbb.cbz");      // 5 wrong size: keep
+        List<Long> cloudSizes2 = Arrays.asList(
+                5000L, 3000L, 9000L, 100L, 5000L, 4999L);
+        SyncCore.ComicCleanupPlan cc = SyncCore.planCloudComicCleanup(
+                true, Arrays.asList(comic, book),
+                Arrays.asList(comic, book), cloudNames2, cloudSizes2);
+        check(cc.deleteIndices.equals(Arrays.asList(0, 4)),
+                "cloud comic cleanup: original comic copies deleted, "
+                + "book/unknown/progress/wrong-size kept");
+        SyncCore.ComicCleanupPlan ccOff =
+                SyncCore.planCloudComicCleanup(
+                        false, Arrays.asList(comic),
+                        Arrays.asList(comic), cloudNames2, cloudSizes2);
+        check(ccOff.deleteIndices.isEmpty(),
+                "cloud comic cleanup: comic sync on deletes nothing");
+        // Downloaded-only comic (not in original library): the
+        // caller passes no original record, so cloud copy stays.
+        SyncCore.ComicCleanupPlan ccDl =
+                SyncCore.planCloudComicCleanup(
+                        true, new ArrayList<>(),
+                        Arrays.asList(comic), cloudNames2, cloudSizes2);
+        check(ccDl.deleteIndices.isEmpty(),
+                "cloud comic cleanup: downloaded-only comic kept");
+        // Manual move to book shelf wins over comic folder.
+        SyncCore.Record movedToBook = comic.copy();
+        movedToBook.shelf = "book"; movedToBook.shelfUpdatedAt = 99;
+        SyncCore.ComicCleanupPlan ccMoved =
+                SyncCore.planCloudComicCleanup(
+                        true, Arrays.asList(movedToBook),
+                        Arrays.asList(movedToBook),
+                        cloudNames2, cloudSizes2);
+        check(ccMoved.deleteIndices.isEmpty(),
+                "cloud comic cleanup: manual book shelf kept");
+        // Conflicting local classification vetoes deletion.
+        SyncCore.ComicCleanupPlan ccVeto =
+                SyncCore.planCloudComicCleanup(
+                        true, Arrays.asList(comic),
+                        Arrays.asList(comic, movedToBook),
+                        cloudNames2, cloudSizes2);
+        check(ccVeto.deleteIndices.isEmpty(),
+                "cloud comic cleanup: conflicting shelf vetoes");
+        // Manual move to comic shelf (epub under no comic folder)
+        // counts as comic.
+        SyncCore.Record movedToComic = book.copy();
+        movedToComic.shelf = "comic"; movedToComic.shelfUpdatedAt = 99;
+        SyncCore.ComicCleanupPlan ccManual =
+                SyncCore.planCloudComicCleanup(
+                        true, Arrays.asList(movedToComic),
+                        Arrays.asList(movedToComic),
+                        cloudNames2, cloudSizes2);
+        check(ccManual.deleteIndices.equals(Arrays.asList(1)),
+                "cloud comic cleanup: manual comic shelf deleted");
+        // Unreadable / no-hash original comic: keep.
+        SyncCore.Record unreadableComic = comic.copy();
+        unreadableComic.localUnreadable = true;
+        check(SyncCore.planCloudComicCleanup(true,
+                Arrays.asList(unreadableComic), Arrays.asList(unreadableComic),
+                cloudNames2, cloudSizes2).deleteIndices.isEmpty(),
+                "cloud comic cleanup: unreadable local comic kept");
+
         System.out.println("ALL TESTS PASSED");
     }
 }

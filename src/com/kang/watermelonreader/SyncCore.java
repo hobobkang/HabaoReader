@@ -823,6 +823,183 @@ public final class SyncCore {
         }
     }
 
+    // ---------- duplicate same-name files inside books/ ----------
+    //
+    // Kang 2026-12-15: Drive books/ held TWO copies of every book
+    // under the identical cloud name (hash suffix included).
+    // Drive allows same-name files, and the upload plan was made
+    // from the listing taken at sync start: when that SAF listing
+    // was stale/missing the other device's upload (or this
+    // device's earlier unconfirmed upload), the book was uploaded
+    // again and the temp->final rename created a second copy
+    // instead of replacing. vc59 merged duplicate books FOLDERS
+    // but never same-name duplicates inside one folder, and
+    // cloudFileByName (a name->file map) silently collapsed them
+    // so nothing downstream ever noticed.
+
+    /** Duplicate-cleanup decision for one folder listing. */
+    public static class DuplicatePlan {
+        /** Indices into the input lists safe to delete. */
+        public final List<Integer> deleteIndices = new ArrayList<>();
+        /** Names kept in full because copies differ in size
+         *  (or size is unknown): reported, never deleted. */
+        public final List<String> keptDifferentSize = new ArrayList<>();
+    }
+
+    /**
+     * Plan same-name duplicate cleanup for ONE books/ folder.
+     * Conservative, in order:
+     *  - only exact same name groups with 2+ copies are touched;
+     *    a single copy is never touched;
+     *  - progress files and temp transfer files are never
+     *    touched (progress lives in the sync root, but the guard
+     *    keeps this safe wherever it is pointed);
+     *  - copies are deleted only when EVERY copy has the same
+     *    known size > 0 (cloud names embed the content-hash
+     *    prefix, so same name + same size = same book); the
+     *    first-listed copy is kept, the rest are deleted;
+     *  - any size difference or unknown (<=0) size keeps every
+     *    copy and reports the name.
+     * Caller orders the listing (oldest first) so the kept copy
+     * is the original upload.
+     */
+    public static DuplicatePlan planDuplicateCleanup(
+            List<String> names, List<Long> sizes) {
+        DuplicatePlan plan = new DuplicatePlan();
+        if (names == null || sizes == null) return plan;
+        java.util.Map<String, List<Integer>> byName =
+                new java.util.LinkedHashMap<>();
+        int n = Math.min(names.size(), sizes.size());
+        for (int i = 0; i < n; i++) {
+            String name = names.get(i);
+            if (name == null || name.isEmpty()) continue;
+            if (isProgressFileName(name)) continue;
+            if (name.contains(".habao-uploading-")
+                    || name.contains(".habao-downloading-")
+                    || name.contains(".habao-writing-")) continue;
+            byName.computeIfAbsent(name,
+                    k -> new ArrayList<>()).add(i);
+        }
+        for (java.util.Map.Entry<String, List<Integer>> e
+                : byName.entrySet()) {
+            List<Integer> idx = e.getValue();
+            if (idx.size() < 2) continue;
+            long size = sizes.get(idx.get(0)) == null
+                    ? 0 : sizes.get(idx.get(0));
+            boolean allSame = size > 0;
+            for (int i : idx) {
+                Long s = sizes.get(i);
+                if (s == null || s != size) allSame = false;
+            }
+            if (!allSame) {
+                plan.keptDifferentSize.add(e.getKey());
+                continue;
+            }
+            for (int k = 1; k < idx.size(); k++)
+                plan.deleteIndices.add(idx.get(k));
+        }
+        return plan;
+    }
+
+    // ---------- cloud comic cleanup under 漫畫完全不同步 ----------
+    //
+    // Kang 2026-12-15: comics are set to never sync, but early /
+    // mistaken syncs may already have uploaded comic files into
+    // the cloud books/ folder. He asked whether those can be
+    // compared and removed. Deleting cloud files is destructive,
+    // so the rule is deliberately narrow (see plan below): only
+    // a cloud file positively identified as a comic-shelf book
+    // that this device holds in its ORIGINAL library is removed.
+    // Anything unknown, ambiguous, or only present as a
+    // downloaded copy stays exactly where it is.
+
+    /** Cloud-comic-cleanup decision for one books/ listing. */
+    public static class ComicCleanupPlan {
+        /** Indices into the input lists safe to delete. */
+        public final List<Integer> deleteIndices = new ArrayList<>();
+    }
+
+    /**
+     * Plan removal of mistakenly-synced comic files from the
+     * cloud books/ folder(s). Conservative, in order:
+     *  - comicNoSync off: delete nothing (comics sync normally);
+     *  - a cloud file is deleted only when ALL hold:
+     *    * its name embeds a hash prefix matching a local record
+     *      the caller proved is in the ORIGINAL library
+     *      (originalRecords), readable, with known hash and size;
+     *    * that record's effective shelf is the comic shelf
+     *      (manual move wins, comic-folder auto-shelf counts);
+     *    * the cloud size is known and exactly equals the local
+     *      size, and the extension matches the record format;
+     *    * no local record with the same hash sits on the book
+     *      shelf (conflicting classification = ambiguous, keep);
+     *  - progress files and temp transfer files never touched;
+     *  - cloud files with no matching original-library comic
+     *    (unknown books, other devices' comics, a comic only
+     *    present here as a single-book download into the sync
+     *    area) are kept: this device cannot prove they are its
+     *    own mistaken uploads, and deleting them could take the
+     *    only copy another device relies on.
+     * Reading-stats sync is unaffected (stats live in the
+     * progress JSON, which is never touched here).
+     */
+    public static ComicCleanupPlan planCloudComicCleanup(
+            boolean comicNoSync, List<Record> originalRecords,
+            List<Record> allLocalRecords,
+            List<String> names, List<Long> sizes) {
+        ComicCleanupPlan plan = new ComicCleanupPlan();
+        if (!comicNoSync || originalRecords == null
+                || names == null || sizes == null) return plan;
+        // Hash prefixes positively identified as original-library
+        // comics, with the size/format the cloud copy must match.
+        java.util.Map<String, Record> comicByPrefix =
+                new java.util.LinkedHashMap<>();
+        for (Record r : originalRecords) {
+            if (r == null || !r.hasLocalFile || r.localUnreadable)
+                continue;
+            if (!isComicShelf(r)) continue;
+            if (r.hash == null || r.hash.length() < 12) continue;
+            if (r.size <= 0) continue;
+            comicByPrefix.put(r.hash.substring(0, 12), r);
+        }
+        if (comicByPrefix.isEmpty()) return plan;
+        // Veto: same hash classified as a book anywhere locally.
+        java.util.Set<String> vetoed = new java.util.HashSet<>();
+        if (allLocalRecords != null)
+            for (Record r : allLocalRecords) {
+                if (r == null || r.hash == null
+                        || r.hash.length() < 12) continue;
+                String prefix = r.hash.substring(0, 12);
+                if (comicByPrefix.containsKey(prefix)
+                        && !isComicShelf(r))
+                    vetoed.add(prefix);
+            }
+        int n = Math.min(names.size(), sizes.size());
+        for (int i = 0; i < n; i++) {
+            String name = names.get(i);
+            if (name == null || name.isEmpty()) continue;
+            if (isProgressFileName(name)) continue;
+            if (name.contains(".habao-uploading-")
+                    || name.contains(".habao-downloading-")
+                    || name.contains(".habao-writing-")) continue;
+            String prefix = hashPrefixOfCloudFile(name);
+            if (prefix == null || vetoed.contains(prefix)) continue;
+            Record r = comicByPrefix.get(prefix);
+            if (r == null) continue;
+            Long size = sizes.get(i);
+            if (size == null || size.longValue() != r.size) continue;
+            if (r.format != null && !r.format.isEmpty()) {
+                int dot = name.lastIndexOf('.');
+                String ext = dot > 0 ? name.substring(dot + 1)
+                        .toLowerCase(Locale.ROOT) : "";
+                if (!ext.equals(r.format.toLowerCase(Locale.ROOT)))
+                    continue;
+            }
+            plan.deleteIndices.add(i);
+        }
+        return plan;
+    }
+
     /**
      * Records synthesised from cloud book files that no progress-JSON
      * entry accounts for (e.g. the uploading device wrote the book
@@ -1173,7 +1350,8 @@ public final class SyncCore {
      * never uploaded, never downloaded (cloud records and orphan
      * cloud files alike), and comic deletion tombstones neither
      * suppress books nor delete cloud files. Existing cloud
-     * comics are left exactly as they are. The caller keeps
+     * comics are handled only by planCloudComicCleanup (narrow:
+     * original-library comics positively identified by hash). The caller keeps
      * local comic records aside and recombines them into the
      * local library; Plan.merged holds only synced books.
      */

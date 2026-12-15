@@ -3048,6 +3048,23 @@ public class SyncManager {
             // already covers them either way.
             consolidateBooksDirs(tree, booksDirs, cloudFileByName,
                     cloudFilesAll, progress, result);
+            // Same-name duplicates INSIDE one books/ folder
+            // (Kang 2026-12-15: every book twice under the
+            // identical name). Folder merging above never
+            // touched these; clean them before planning so
+            // downloads/uploads see one copy per name.
+            dedupeCloudBookFiles(tree, booksDirs, cloudFileByName,
+                    cloudFilesAll, progress, result);
+            // 漫畫完全不同步 cleanup (Kang 2026-12-15): remove
+            // comic files mistakenly synced into books/ earlier.
+            // Narrow rule in SyncCore.planCloudComicCleanup —
+            // only original-library comics identified by
+            // hash+size; unknown/downloaded-only cloud comics,
+            // book-shelf books and progress files are untouched.
+            if (excludeComics)
+                cleanupCloudComics(localBooks, localRecords,
+                        cloudFileByName, cloudFilesAll,
+                        progress, result);
             for (Child ch : rootChildren)
                 if (ch.name.startsWith(FALLBACK_PREFIX)) {
                     String bare = ch.name.substring(
@@ -3122,8 +3139,8 @@ public class SyncManager {
                         + plan.excludedComics
                         + " 本未同步（不寫入進度檔、不上傳、"
                         + "不下載、刪除不傳；閱讀統計時間仍同步）；"
-                        + "已在雲端的舊漫畫"
-                        + "保留不自動刪除");
+                        + "雲端舊漫畫只清理能確認是本機原始書庫"
+                        + "漫畫的書檔，其他保留");
             result.deleted = plan.deletedTitles.size();
             result.deletedTitles.addAll(plan.deletedTitles);
             result.progressUpdated = plan.progressUpdated;
@@ -3264,6 +3281,56 @@ public class SyncManager {
                             "雲端不支援建立 " + BOOKS_DIR
                             + "/ 子資料夾，書籍改存同步資料夾根目錄"
                             + "（檔名加 " + FALLBACK_PREFIX + " 前綴）");
+            }
+
+            // Re-list the cloud immediately before uploading and
+            // drop uploads already present (Kang 2026-12-15:
+            // every book twice under the identical name). The
+            // plan was made from the sync-start listing, which
+            // can be minutes old (scan + hashing) and may have
+            // missed the other device's upload — or this
+            // device's earlier unconfirmed one — through Drive
+            // SAF propagation delay. Drive allows same-name
+            // files, so re-uploading creates a second copy
+            // instead of replacing. A failed re-list keeps the
+            // plan as-is; dedupeCloudBookFiles next sync is the
+            // backstop.
+            if (!plan.uploads.isEmpty()) {
+                try {
+                    List<String> present = new ArrayList<>();
+                    for (Child dir : booksDirs)
+                        for (Child f : listChildren(tree, dir.docId,
+                                "上傳前再次確認雲端已有書籍…")) {
+                            present.add(f.name);
+                            cloudFileByName.put(f.name, f);
+                            if (!cloudNames.contains(f.name))
+                                cloudNames.add(f.name);
+                            List<Child> copies = cloudFilesAll
+                                    .computeIfAbsent(f.name,
+                                            k -> new ArrayList<>());
+                            boolean alreadyKnown = false;
+                            for (Child c : copies)
+                                if (c.docId.equals(f.docId))
+                                    alreadyKnown = true;
+                            if (!alreadyKnown) copies.add(f);
+                        }
+                    for (Child ch : listChildren(tree, rootDocId,
+                            "上傳前再次確認雲端已有書籍…"))
+                        if (ch.name.startsWith(FALLBACK_PREFIX))
+                            present.add(ch.name.substring(
+                                    FALLBACK_PREFIX.length()));
+                    int before = plan.uploads.size();
+                    plan.uploads.removeIf(r ->
+                            SyncCore.findCloudFile(r, present) != null);
+                    if (plan.uploads.size() < before) {
+                        result.plannedUploads = plan.uploads.size();
+                        result.note = appendNote(result.note,
+                                "雲端已有 " + (before - plan.uploads.size())
+                                + " 本書，跳過重複上傳");
+                    }
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                }
             }
 
             // Uploads, each verified afterwards by re-listing the cloud
@@ -4091,6 +4158,214 @@ public class SyncManager {
             throw new IllegalStateException(e);
         } catch (Exception ignored) {}
         return null;
+    }
+
+    /** True if a book uri points into one of the added
+     *  original-library paths (folder tree or single file).
+     *  Downloaded copies live in the sync area / internal
+     *  storage and return false, as do opaque ids that cannot
+     *  prove containment — cleanup must err on keeping. */
+    private boolean isInOriginalLibrary(String uriString) {
+        if (uriString == null || uriString.isEmpty()) return false;
+        Uri book;
+        try {
+            book = Uri.parse(uriString);
+        } catch (Exception e) {
+            return false;
+        }
+        String bookDocId;
+        try {
+            bookDocId = DocumentsContract.getDocumentId(book);
+        } catch (Exception e) {
+            return false; // file:// download area etc.
+        }
+        for (Uri original : getOriginalPaths()) {
+            if (uriString.equals(original.toString())) return true;
+            LocalDirs.Relation rel = LocalDirs.relation(
+                    original.getAuthority(), docIdOf(original),
+                    book.getAuthority(), bookDocId);
+            if (rel == LocalDirs.Relation.SAME
+                    || rel == LocalDirs.Relation.CONTAINS)
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Delete mistakenly-synced comic files from the cloud
+     * books/ folder(s) while 漫畫完全不同步 is on (Kang
+     * 2026-12-15). Decision logic is
+     * SyncCore.planCloudComicCleanup: only cloud copies whose
+     * hash prefix + size + format match a readable comic-shelf
+     * book in this device's ORIGINAL library. Book-shelf books,
+     * unknown cloud files, comics present here only as a
+     * single-book download, and progress files are never
+     * touched; reading-stats sync (progress JSON) is
+     * unaffected. A failed delete keeps the file for the next
+     * sync and is noted, without failing the sync.
+     * cloudFileByName/cloudFilesAll are updated in place.
+     * Call only when comic-no-sync is on; the planner also
+     * re-checks the switch.
+     */
+    private void cleanupCloudComics(List<BookStore.Book> localBooks,
+            List<SyncCore.Record> localRecords,
+            Map<String, Child> cloudFileByName,
+            Map<String, List<Child>> cloudFilesAll,
+            ProgressListener progress, Result result)
+            throws Exception {
+        // Records proved to sit in the original library
+        // (localBooks/localRecords are built in parallel).
+        List<SyncCore.Record> originalRecords = new ArrayList<>();
+        int paired = Math.min(localBooks.size(), localRecords.size());
+        for (int i = 0; i < paired; i++)
+            if (isInOriginalLibrary(localBooks.get(i).uri))
+                originalRecords.add(localRecords.get(i));
+        if (originalRecords.isEmpty()) return;
+        // Every copy in every books/ folder (duplicates included;
+        // root fallback files are out of scope and kept).
+        List<Child> copies = new ArrayList<>();
+        for (List<Child> list : cloudFilesAll.values())
+            copies.addAll(list);
+        if (copies.isEmpty()) return;
+        List<String> names = new ArrayList<>();
+        List<Long> sizes = new ArrayList<>();
+        for (Child ch : copies) {
+            names.add(ch.name);
+            sizes.add(ch.size);
+        }
+        SyncCore.ComicCleanupPlan plan =
+                SyncCore.planCloudComicCleanup(true,
+                        originalRecords, localRecords, names, sizes);
+        if (plan.deleteIndices.isEmpty()) return;
+        stage(progress, 22, "清理雲端誤同步的漫畫書檔…");
+        int deletedCopies = 0, failed = 0;
+        java.util.Set<String> deletedNames =
+                new java.util.HashSet<>();
+        for (int idx : plan.deleteIndices) {
+            checkpoint();
+            Child copy = copies.get(idx);
+            try {
+                if (!deleteDocumentCancellable(copy.uri,
+                        "刪除雲端誤同步漫畫《" + copy.name + "》…"))
+                    throw new IOException("provider 拒絕刪除");
+                deletedCopies++;
+                deletedNames.add(copy.name);
+                List<Child> sameName = cloudFilesAll.get(copy.name);
+                if (sameName != null) {
+                    sameName.removeIf(
+                            c -> c.docId.equals(copy.docId));
+                    if (sameName.isEmpty()) {
+                        cloudFilesAll.remove(copy.name);
+                        cloudFileByName.remove(copy.name);
+                    } else {
+                        cloudFileByName.put(copy.name,
+                                sameName.get(0));
+                    }
+                }
+            } catch (Exception e) {
+                if (operationCancelled()) throw e;
+                failed++;
+            }
+        }
+        if (deletedCopies > 0)
+            result.note = appendNote(result.note,
+                    "雲端誤同步漫畫已自動清理 "
+                    + deletedNames.size() + " 本"
+                    + (deletedCopies > deletedNames.size()
+                            ? "（" + deletedCopies + " 份）" : "")
+                    + "（只刪能確認是本機原始書庫漫畫的雲端書檔）");
+        if (failed > 0)
+            result.note = appendNote(result.note,
+                    "雲端誤同步漫畫有 " + failed
+                    + " 份刪除失敗，下次同步再試（本機漫畫不受影響）");
+    }
+
+    /**
+     * Delete same-name duplicate book files inside each books/
+     * folder (Kang 2026-12-15: every book twice under the
+     * identical cloud name). Decision logic is
+     * SyncCore.planDuplicateCleanup: only same name + same known
+     * size copies beyond the first (oldest) are deleted; size
+     * differences keep everything and are noted. A failed delete
+     * keeps the copy for the next sync and is noted, but does
+     * not fail the sync — the book itself is present either way.
+     * cloudFileByName/cloudFilesAll are updated in place.
+     */
+    private void dedupeCloudBookFiles(Uri tree, List<Child> booksDirs,
+            Map<String, Child> cloudFileByName,
+            Map<String, List<Child>> cloudFilesAll,
+            ProgressListener progress, Result result)
+            throws Exception {
+        int deleted = 0, failed = 0;
+        for (Child dir : booksDirs) {
+            List<Child> children;
+            try {
+                children = listChildren(tree, dir.docId,
+                        "檢查雲端 " + dir.name + " 重複書檔…");
+            } catch (Exception e) {
+                if (operationCancelled()) throw e;
+                result.note = appendNote(result.note,
+                        "雲端 " + dir.name + " 重複書檔檢查列舉失敗（"
+                        + e.getMessage() + "），下次同步再試");
+                continue;
+            }
+            // Files only, oldest first so the kept copy is the
+            // original upload.
+            List<Child> files = new ArrayList<>();
+            for (Child ch : children)
+                if (!SyncCore.isDirectoryMime(ch.mime)) files.add(ch);
+            files.sort((a, b) -> Long.compare(a.modified, b.modified));
+            List<String> names = new ArrayList<>();
+            List<Long> sizes = new ArrayList<>();
+            for (Child ch : files) {
+                names.add(ch.name);
+                sizes.add(ch.size);
+            }
+            SyncCore.DuplicatePlan plan =
+                    SyncCore.planDuplicateCleanup(names, sizes);
+            for (String name : plan.keptDifferentSize)
+                result.note = appendNote(result.note,
+                        "《" + name + "》雲端有同名檔案但大小不同，"
+                        + "兩份都保留");
+            if (plan.deleteIndices.isEmpty()) continue;
+            stage(progress, 22, "清理雲端重複書檔…");
+            for (int idx : plan.deleteIndices) {
+                checkpoint();
+                Child dup = files.get(idx);
+                try {
+                    if (!deleteDocumentCancellable(dup.uri,
+                            "刪除雲端重複書檔《" + dup.name + "》…"))
+                        throw new IOException("provider 拒絕刪除");
+                    deleted++;
+                    List<Child> copies = cloudFilesAll.get(dup.name);
+                    if (copies != null)
+                        copies.removeIf(c -> c.docId.equals(dup.docId));
+                    // Point the name at a surviving copy.
+                    Child survivor = null;
+                    for (Child ch : files)
+                        if (ch.name.equals(dup.name)
+                                && !ch.docId.equals(dup.docId)
+                                && !plan.deleteIndices.contains(
+                                        files.indexOf(ch))) {
+                            survivor = ch;
+                            break;
+                        }
+                    if (survivor != null)
+                        cloudFileByName.put(dup.name, survivor);
+                } catch (Exception e) {
+                    if (operationCancelled()) throw e;
+                    failed++;
+                }
+            }
+        }
+        if (deleted > 0)
+            result.note = appendNote(result.note,
+                    "雲端同名重複書檔已自動清理 " + deleted
+                    + " 份（每本保留一份）");
+        if (failed > 0)
+            result.note = appendNote(result.note,
+                    "雲端重複書檔有 " + failed
+                    + " 份刪除失敗，下次同步再試（書不會遺失）");
     }
 
     /**
