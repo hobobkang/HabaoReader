@@ -175,6 +175,7 @@ public class MainActivity extends Activity {
     };
     private final List<Button> autoSyncButtons = new ArrayList<>();
     private final List<Button> comicNoSyncButtons = new ArrayList<>();
+    private final List<Button> streamingButtons = new ArrayList<>();
     // Cloud-choice buttons (library + settings sync section share the
     // builder); parallel list holds each button's cloud name so the
     // currently configured cloud can be marked ● (v1.5).
@@ -221,6 +222,14 @@ public class MainActivity extends Activity {
 
     // Reader state
     private BookStore.Book currentBook;
+    // 串流模式 session: the cloud book currently open from the
+    // cache dir, if any. currentBook is then a reading copy
+    // whose uri points at streamingCacheFile; the stored
+    // record keeps no uri (BookStore strips cache uris), and
+    // the cache copy + extraction caches are deleted when the
+    // book is closed, another book opens, or the app exits.
+    private BookStore.Book streamingSessionBook;
+    private File streamingCacheFile;
     // Reading-stats timing: tick every 30s while reading;
     // credit stops IDLE_CAP after the last page turn/tap so a
     // book left open does not inflate the totals.
@@ -492,6 +501,15 @@ public class MainActivity extends Activity {
         latestKnownUrl = safeString("latestKnownUrl", "");
         latestKnownNotes = safeString("latestKnownNotes", "");
         applyOrientation();
+        // 串流模式 crash/process-death leftover: a streamed
+        // book's cache copy is only for the reading session
+        // that fetched it. Nothing is being read yet at
+        // startup, so clear it (and stale extraction caches of
+        // cloud-only books) in the background.
+        new Thread(() -> {
+            sync.clearStreamingCache(null);
+            clearStaleStreamingExtractionCaches();
+        }).start();
         showLibrary();
         if (!store.quarantineNote.isEmpty())
             toast(store.quarantineNote);
@@ -587,7 +605,15 @@ public class MainActivity extends Activity {
             File cache = getCacheDir();
             File[] files = cache.listFiles();
             if (files != null)
-                for (File f : files) deleteRecursive(f);
+                for (File f : files) {
+                    // Never delete the book being streamed
+                    // right now from under the reader.
+                    if (streamingSessionBook != null
+                            && SyncCore.STREAMING_CACHE_DIR
+                                    .equals(f.getName()))
+                        continue;
+                    deleteRecursive(f);
+                }
             sync.clearScanCache();
             runOnUiThread(() ->
                     toast("已清除快取與損壞狀態，書庫路徑／進度／設定保留"));
@@ -714,10 +740,39 @@ public class MainActivity extends Activity {
         refreshComicNoSyncButtons();
         refreshSyncViews();
         toast(on
-                ? "已開啟漫畫完全不同步：漫畫不進雲端進度、不上傳、"
+                ? "已開啟漫畫完全不同步：漫畫進度不進雲端、不上傳、"
                 + "不下載，刪除也不傳（閱讀統計時間仍同步）；"
                 + "雲端舊漫畫保留不自動刪除"
                 : "已關閉漫畫完全不同步：漫畫恢復照常同步");
+    }
+
+    private void refreshStreamingButtons() {
+        boolean on = sync.isStreamingMode();
+        for (Button b : streamingButtons)
+            styleOptionButton(b, on,
+                    "串流模式（雲端書不下載，點開才抓）："
+                    + (on ? "開啟" : "關閉"));
+    }
+
+    private void toggleStreamingMode() {
+        boolean on = !sync.isStreamingMode();
+        sync.setStreamingMode(on);
+        refreshStreamingButtons();
+        refreshSyncViews();
+        toast(on
+                ? "已開啟串流模式：同步只同步進度／書籤／畫線／"
+                + "統計，不下載雲端書檔；書櫃照常顯示雲端書，"
+                + "點開才抓那一本到暫存閱讀，關閉後清除。"
+                + "本機新書照常上傳，已下載的書不受影響"
+                : "已關閉串流模式：下次同步恢復下載雲端書");
+        // Turning it off should bring the books down without
+        // making the user hunt for the sync button; turning it
+        // on needs no sync (nothing to undo, downloaded books
+        // stay). In the reader, leave sync to the usual paths.
+        if (!on && !inReader && sync.getFolderUri() != null)
+            runSyncUser();
+        else if (!inReader)
+            refreshLibraryOrSettings();
     }
 
     @Override public void onConfigurationChanged(Configuration c) {
@@ -1414,6 +1469,7 @@ public class MainActivity extends Activity {
         duplicateCleanupButtons.clear();
         autoSyncButtons.clear();
         comicNoSyncButtons.clear();
+        streamingButtons.clear();
         cloudButtons.clear();
         cloudButtonNames.clear();
         manualSyncButtons.clear();
@@ -1840,7 +1896,8 @@ public class MainActivity extends Activity {
             it.meta = BookFormats.label(b.format) + "・進度 " + pct
                     + (b.updatedAt > 0
                     ? "・" + fmt.format(new Date(b.updatedAt)) : "")
-                    + (b.uri.isEmpty() ? "・未下載" : "");
+                    + SyncCore.cloudShelfSuffix(!b.uri.isEmpty(),
+                            sync.isStreamingMode());
             it.click = () -> openLibraryBook(b);
             it.longClick = v -> enterSelectMode(it);
             items.add(it);
@@ -2074,19 +2131,43 @@ public class MainActivity extends Activity {
             runSyncUser();
             return;
         }
-        if (sync.isComicNoSync()
-                && SyncCore.isComicShelf(b.toRecord())) {
+        int action = SyncCore.streamingOpenAction(false,
+                sync.isStreamingMode(), b.format,
+                sync.isComicNoSync(),
+                SyncCore.isComicShelf(b.toRecord()));
+        if (action == SyncCore.OPEN_SINGLE_DOWNLOAD_PROMPT) {
             new AlertDialog.Builder(this)
                     .setTitle("尚未下載")
                     .setMessage("《" + b.title + "》在漫畫櫃，"
                             + "而「漫畫完全不同步」開啟中，"
-                            + "一般同步不會下載它。\n\n"
+                            + "一般同步不會下載它"
+                            + (sync.isStreamingMode()
+                            ? "，串流模式也不會抓它" : "")
+                            + "。\n\n"
                             + "可以只下載這一本（不影響其他漫畫，"
                             + "也不會把進度寫回雲端）。")
                     .setPositiveButton("單本下載",
                             (d, w) -> downloadSingleExplicit(b, false))
                     .setNegativeButton("稍後", null)
                     .show();
+            return;
+        }
+        if (action == SyncCore.OPEN_STREAM_UNSUPPORTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle("串流模式不支援這個格式")
+                    .setMessage("《" + b.title + "》"
+                            + SyncCore.streamingUnsupportedReason(
+                                    b.format)
+                            + "\n\n單本下載後這本書會留在本機，"
+                            + "其他雲端書仍維持串流模式。")
+                    .setPositiveButton("單本下載",
+                            (d, w) -> downloadSingleExplicit(b, false))
+                    .setNegativeButton("稍後", null)
+                    .show();
+            return;
+        }
+        if (action == SyncCore.OPEN_FETCH_STREAM) {
+            fetchStreamingExplicit(b, false);
             return;
         }
         toast("開始同步，下載這本書…");
@@ -2155,6 +2236,156 @@ public class MainActivity extends Activity {
                         showDownloadFailure(b, result);
                     }
                 });
+    }
+
+    /** 串流模式 tap: fetch just this book to cache, then open
+     *  it from there. The stored record keeps no uri; progress
+     *  saves during reading strip the cache uri (BookStore),
+     *  and closing the book deletes the cache copy. */
+    private void fetchStreamingExplicit(BookStore.Book b,
+                                        boolean force) {
+        if (manualSyncRunning) {
+            SyncOperation.Info info = currentSyncHandle == null
+                    ? null : currentSyncHandle.info();
+            toast("同步仍在進行（"
+                    + (info == null ? "處理中" : info.step)
+                    + "），請等它結束或按「取消同步」後再點這本書");
+            return;
+        }
+        toast("抓取《" + b.title + "》到暫存…");
+        startSyncOperation("串流抓取",
+                (handle, progress) -> sync.fetchStreamingBook(
+                        handle, b, force, progress),
+                result -> {
+                    if (result.ok
+                            && !result.streamingCacheUri.isEmpty()) {
+                        BookStore.Book stored = findStoredBook(b);
+                        openStreamingBook(
+                                stored != null ? stored : b,
+                                result.streamingCacheUri,
+                                result.streamingHash);
+                    } else if (!result.ok && !result.cancelled) {
+                        showStreamingFailure(b, result);
+                    }
+                });
+    }
+
+    /** 明說串流抓取失敗原因；雲端檔損壞時提供強制重新抓取，
+     *  其他失敗可改單本下載（書會留在本機）。 */
+    private void showStreamingFailure(BookStore.Book b,
+            SyncManager.Result result) {
+        String reason = null;
+        if (result != null)
+            for (String f : result.downloadFailures)
+                if (f.startsWith("《" + b.title + "》")) {
+                    reason = f;
+                    break;
+                }
+        if (reason == null)
+            reason = "《" + b.title + "》抓取失敗，"
+                    + "原因未明（詳情見設定同步區），請再試一次";
+        AlertDialog.Builder dlg = new AlertDialog.Builder(this)
+                .setTitle("無法串流開啟")
+                .setMessage(reason)
+                .setNegativeButton("知道了", null);
+        if (reason.contains("雲端檔損壞"))
+            dlg.setPositiveButton("強制重新抓取",
+                    (d, w) -> fetchStreamingExplicit(b, true));
+        else if (!reason.contains("沒有書檔"))
+            dlg.setPositiveButton("改單本下載",
+                    (d, w) -> downloadSingleExplicit(b, false));
+        dlg.show();
+    }
+
+    /** Open a fetched streaming book: reading copy with the
+     *  cache uri, session fields set so close/switch/exit
+     *  deletes the cache copy. The stored record is untouched
+     *  (still a cloud book with no local file). */
+    private void openStreamingBook(BookStore.Book stored,
+            String cacheUri, String hash) {
+        BookStore.Book reading = BookStore.Book.fromRecord(
+                stored.toRecord(), cacheUri);
+        reading.addedAt = stored.addedAt;
+        if (!hash.isEmpty() && reading.hash.isEmpty()) {
+            SyncCore.Record r = reading.toRecord();
+            SyncCore.applyHash(r, hash);
+            reading.applyRecord(r);
+            reading.uri = cacheUri;
+        }
+        // Previous streamed book (next-episode flow): its
+        // cache file was already replaced by this fetch, but
+        // its extraction caches and session still need the
+        // normal close-out before the new session starts.
+        if (streamingSessionBook != null) {
+            flushStats();
+            saveProgress();
+            String keep = null;
+            try {
+                keep = new File(Uri.parse(cacheUri).getPath())
+                        .getName();
+            } catch (Exception ignored) {}
+            clearStreamingSession(keep);
+        }
+        streamingSessionBook = reading;
+        try {
+            streamingCacheFile = new File(
+                    Uri.parse(cacheUri).getPath());
+        } catch (Exception e) {
+            streamingCacheFile = null;
+        }
+        openBook(reading);
+    }
+
+    /** Delete the streaming session's cache copy and its
+     *  extraction caches (extracted text / comic pages / PDF
+     *  figures — regenerable, and keeping them would defeat
+     *  the space saving). Caller must have saved progress
+     *  first and must not be about to keep reading this book.
+     *  Safe to call when no session is active. */
+    private void clearStreamingSession() {
+        clearStreamingSession(null);
+    }
+
+    /** keepCacheName: a just-fetched next book's cache file
+     *  that must survive clearing the previous session. */
+    private void clearStreamingSession(String keepCacheName) {
+        BookStore.Book book = streamingSessionBook;
+        File cache = streamingCacheFile;
+        streamingSessionBook = null;
+        streamingCacheFile = null;
+        if (book == null && cache == null) return;
+        closePdfRenderer();
+        if (cache != null
+                && !cache.getName().equals(keepCacheName))
+            cache.delete();
+        sync.clearStreamingCache(keepCacheName);
+        if (book != null) clearExtractionCaches(book);
+    }
+
+    /** Regenerable per-book extraction caches in the cache
+     *  dir. The TOC cache is tiny and kept (reopening the
+     *  same streamed book then skips TOC parsing). */
+    private void clearExtractionCaches(BookStore.Book book) {
+        deleteRecursive(comicCacheDir(book));
+        deleteRecursive(pdfImageDir(book));
+        for (String suffix : new String[]{"-epub.txt",
+                "-text-v1.txt"})
+            new File(getCacheDir(), book.id + suffix).delete();
+        clearPdfCaches(book);
+    }
+
+    /** Startup sweep: extraction caches of cloud-only books
+     *  are streaming leftovers (or from a since-removed local
+     *  copy); they are regenerable and only waste space.
+     *  Background thread only. */
+    private void clearStaleStreamingExtractionCaches() {
+        try {
+            for (BookStore.Book b : store.load()) {
+                // A book opened meanwhile owns its caches now.
+                if (streamingSessionBook != null) return;
+                if (b.uri.isEmpty()) clearExtractionCaches(b);
+            }
+        } catch (Exception ignored) {}
     }
 
     // ---------- library multi-select (Kang) ----------
@@ -2521,8 +2752,35 @@ public class MainActivity extends Activity {
         view.setImageBitmap(coverPlaceholder);
         if (safeMode) return; // safe startup: no cover loading
         if (b.uri.isEmpty()) {
-            view.setImageBitmap(textCoverBitmap(b));
-            return; // cloud-only: text cover + 未下載
+            // Cloud-only book (未下載 / 串流模式雲端書): never
+            // fetch the book just for a cover. An already-cached
+            // cover thumbnail (from when it was downloaded) may
+            // be shown; otherwise the text placeholder stands.
+            File cachedCover = new File(coverCacheDir(),
+                    key + ".jpg");
+            if (!cachedCover.isFile()) {
+                view.setImageBitmap(textCoverBitmap(b));
+                return;
+            }
+            final int gen0 = coverGeneration;
+            coverExecutor.execute(() -> {
+                if (gen0 != coverGeneration) return;
+                if (!key.equals(view.getTag())) return;
+                Bitmap bmp = null;
+                try {
+                    bmp = decodeSampled(cachedCover, 240);
+                } catch (OutOfMemoryError oom) {
+                    bmp = null;
+                }
+                final Bitmap result = bmp != null ? bmp
+                        : textCoverBitmap(b);
+                runOnUiThread(() -> {
+                    if (gen0 == coverGeneration
+                            && key.equals(view.getTag()))
+                        view.setImageBitmap(result);
+                });
+            });
+            return;
         }
         final int gen = coverGeneration;
         coverExecutor.execute(() -> {
@@ -2778,6 +3036,7 @@ public class MainActivity extends Activity {
         duplicateCleanupButtons.clear();
         autoSyncButtons.clear();
         comicNoSyncButtons.clear();
+        streamingButtons.clear();
         cloudButtons.clear();
         cloudButtonNames.clear();
         manualSyncButtons.clear();
@@ -3127,11 +3386,16 @@ public class MainActivity extends Activity {
         String auto = "\n自動同步：" + (autoSync
                 ? "開啟（開啟軟體期間每 10 分鐘；軟體關閉後不背景同步）" : "關閉")
                 + "\n漫畫完全不同步：" + (sync.isComicNoSync()
-                        ? "開啟（漫畫櫃的書不寫入雲端進度、不上傳、"
+                        ? "開啟（漫畫櫃的書進度不寫入雲端、不上傳、"
                         + "不下載，刪除與書籤也不傳；已在雲端的"
                         + "舊漫畫不會自動刪除，要刪請到雲端資料夾"
                         + "手動刪除）"
-                        : "關閉（漫畫照常同步）");
+                        : "關閉（漫畫照常同步）")
+                + "\n串流模式：" + (sync.isStreamingMode()
+                        ? "開啟（不下載雲端書檔，點開才抓到暫存；"
+                        + "進度／書籤／畫線／統計照常同步，"
+                        + "本機新書照常上傳）"
+                        : "關閉（雲端書照常下載）");
         String notice = "\n同步會把書庫的書與閱讀進度上傳到你選的雲端資料夾；"
                 + "其他裝置選同一個資料夾，就會自動下載書並接上進度。"
                 + "自動同步開啟時新書也會上傳，請留意雲端空間與流量。"
@@ -3166,7 +3430,9 @@ public class MainActivity extends Activity {
                 + "\n自動同步：" + (autoSync
                         ? "開啟（開啟軟體期間每 10 分鐘）" : "關閉")
                 + (sync.isComicNoSync()
-                        ? "\n漫畫完全不同步：開啟" : "");
+                        ? "\n漫畫完全不同步：開啟" : "")
+                + (sync.isStreamingMode()
+                        ? "\n串流模式：開啟（雲端書點開才抓）" : "");
     }
 
     private void refreshSyncViews() {
@@ -3290,12 +3556,38 @@ public class MainActivity extends Activity {
         comicLp.setMargins(dp(2), dp(2), dp(2), dp(2));
         root.addView(comicNoSyncBtn, comicLp);
         refreshComicNoSyncButtons();
-        root.addView(label("開啟後，漫畫櫃的書完全不同步：不寫入雲端"
-                + "進度、不上傳檔案、不下載雲端漫畫，刪除與書籤"
+        root.addView(label("開啟後，漫畫櫃的書完全不同步：進度不寫入"
+                + "雲端、不上傳檔案、不下載雲端漫畫，刪除與書籤"
                 + "也不傳到其他裝置（本機進度照常保留；閱讀統計"
                 + "時間仍跨裝置同步）。已在"
                 + "雲端的舊漫畫不會自動刪除，要刪請到雲端資料夾"
                 + "手動刪除。關閉後漫畫恢復照常同步。", 14));
+        // 串流模式 (background vc65): cloud books stay in the
+        // cloud; sync carries progress/bookmarks/highlights/
+        // stats only, tapping a cloud book fetches just it to
+        // cache. Default off, per device.
+        Button streamingBtn = bigButton("");
+        streamingBtn.setTextSize(15);
+        streamingBtn.setOnClickListener(
+                v -> toggleStreamingMode());
+        streamingButtons.add(streamingBtn);
+        LinearLayout.LayoutParams streamingLp =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        streamingLp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        root.addView(streamingBtn, streamingLp);
+        refreshStreamingButtons();
+        root.addView(label("開啟後，同步只同步進度、書籤、畫線與"
+                + "閱讀統計，不下載雲端書檔，省空間也省流量。"
+                + "書櫃照常顯示雲端所有的書（標示「雲端」，"
+                + "沒有封面時顯示書名占位，不會為了封面下載整本）；"
+                + "點開一本才把那一本抓到暫存閱讀，關閉或換書後"
+                + "自動清除暫存，下次點開再抓一次（需要網路）。"
+                + "本機新書照常上傳到雲端給其他裝置，已下載的書"
+                + "不受影響、照常開啟。CBR／CB7 等格式不支援串流，"
+                + "點開時會說明並可改單本下載；漫畫完全不同步"
+                + "開啟時，漫畫櫃的書仍不串流抓取。", 14));
         // No progress strip here: feedback lives in the always-visible
         // sticky settings header / library bottom area (v1.4), so it is
         // on screen whichever manual-sync button was pressed.
@@ -4003,6 +4295,9 @@ public class MainActivity extends Activity {
         } else if ("單本下載".equals(currentSyncKind)) {
             setSyncFeedback(100, result.ok ? status
                     : "下載失敗（點該書看原因）");
+        } else if ("串流抓取".equals(currentSyncKind)) {
+            setSyncFeedback(100, result.ok ? status
+                    : "抓取失敗（點該書看原因）");
         } else if (result.ok && status != null
                 && status.startsWith("已同步")
                 && !result.downloadFailures.isEmpty()) {
@@ -4074,7 +4369,14 @@ public class MainActivity extends Activity {
         currentBook.pdfReflow = stored.pdfReflow;
         currentBook.updatedAt = stored.updatedAt;
         currentBook.cloudFile = stored.cloudFile;
-        if (!stored.uri.isEmpty()) currentBook.uri = stored.uri;
+        // While streaming, keep reading the cache copy even
+        // if a real local file appeared meanwhile (single
+        // download / sync with the switch off); it is used
+        // from the next open, and the cache copy is still
+        // deleted on close as usual.
+        if (!stored.uri.isEmpty()
+                && streamingSessionBook == null)
+            currentBook.uri = stored.uri;
         toast("已同步到其他裝置的進度");
         if (modeChanged) {
             openBook(currentBook);
@@ -4437,6 +4739,16 @@ public class MainActivity extends Activity {
     }
 
     private void openBook(BookStore.Book book) {
+        // Switching away from a streamed book: save its
+        // progress, then delete its cache copy. Reopening the
+        // same streamed book (PDF mode switch, synced-progress
+        // mode change) keeps the session and the cache file.
+        if (streamingSessionBook != null
+                && book != streamingSessionBook) {
+            flushStats();
+            saveProgress();
+            clearStreamingSession();
+        }
         // v1.12: adopt the newest stored record for this book before
         // restoring, so a stale library snapshot (or duplicate copy)
         // cannot resurrect old progress on close/sync.
@@ -4485,6 +4797,7 @@ public class MainActivity extends Activity {
         duplicateCleanupButtons.clear();
         autoSyncButtons.clear();
         comicNoSyncButtons.clear();
+        streamingButtons.clear();
         cloudButtons.clear();
         cloudButtonNames.clear();
         manualSyncButtons.clear();
@@ -5621,6 +5934,11 @@ public class MainActivity extends Activity {
             settings.edit().putLong("lastExitAt",
                     System.currentTimeMillis()).commit();
         }
+        // 串流模式: progress already committed above (cache
+        // uri stripped on save); delete the cache copy. The
+        // background close-sync only writes the progress file
+        // and never touches the cache dir.
+        clearStreamingSession();
         finishAndRemoveTask();
     }
 
@@ -5672,6 +5990,9 @@ public class MainActivity extends Activity {
         flushStats();
         statsHandler.removeCallbacks(statsTick);
         saveProgress();
+        // 串流模式: progress is saved (and syncs below), the
+        // cache copy goes. Next tap fetches it again.
+        clearStreamingSession();
         currentBook = null;
         showLibrary();
         runSync(() -> { if (!inReader) refreshLibraryOrSettings(); });
@@ -6315,8 +6636,10 @@ public class MainActivity extends Activity {
                     progressUserMoved = true;
                     saveProgress();
                     if (next.uri.isEmpty()) {
-                        toast("下一集還沒下載，開始同步…");
-                        runSyncUser();
+                        // Same tap decision as the shelf:
+                        // streaming fetch, unsupported-format /
+                        // comic-no-sync dialog, or sync download.
+                        downloadUndownloadedBook(next);
                     } else {
                         openBook(next);
                     }

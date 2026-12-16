@@ -298,6 +298,55 @@ public class SyncManager {
         prefs.edit().putBoolean("comicNoSync", on).apply();
     }
 
+    /** 串流模式 (background vc65): per-device, default OFF.
+     *  When on, full sync merges/writes progress, bookmarks,
+     *  highlights and stats and still uploads local-only books,
+     *  but downloads no cloud book files — the shelf shows
+     *  cloud books and tapping one fetches just that book into
+     *  the cache dir for reading (fetchStreamingBook), deleted
+     *  when the book is closed. Books already downloaded stay
+     *  local and open locally; turning the switch off resumes
+     *  normal downloading on the next sync. Orthogonal to
+     *  漫畫完全不同步, which still wins for comic-shelf books. */
+    public boolean isStreamingMode() {
+        try {
+            return prefs.getBoolean("streamingMode", false);
+        } catch (ClassCastException e) {
+            return false;
+        }
+    }
+
+    public void setStreamingMode(boolean on) {
+        prefs.edit().putBoolean("streamingMode", on).apply();
+    }
+
+    /** The streaming cache dir (app cache / streaming/). */
+    public File streamingCacheDir() {
+        File dir = new File(ctx.getCacheDir(),
+                SyncCore.STREAMING_CACHE_DIR);
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    /** Delete streaming cache copies except keepName (null =
+     *  all). Only our own cache names go (SyncCore plan).
+     *  Called at app start (crash leftover), on book
+     *  close/switch/exit and before a fetch — never from a
+     *  sync, because auto-sync can run while a streamed book
+     *  is being read and must not delete it under the reader. */
+    public void clearStreamingCache(String keepName) {
+        try {
+            File dir = streamingCacheDir();
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            List<String> names = new ArrayList<>();
+            for (File f : files) if (f.isFile()) names.add(f.getName());
+            for (String name : SyncCore.streamingCacheCleanup(
+                    names, keepName))
+                new File(dir, name).delete();
+        } catch (Exception ignored) {}
+    }
+
     /** Forget the sync folder (does not delete anything in the cloud). */
     public void clearFolder() {
         prefs.edit().putString("syncFolderUri", "")
@@ -651,6 +700,14 @@ public class SyncManager {
                 Collections.synchronizedList(new ArrayList<>());
         public volatile int progressUpdated = 0;
         public volatile int excludedComics = 0; // 漫畫完全不同步 skipped
+        /** 串流模式: cloud books left undownloaded on purpose
+         *  (on the shelf, fetched to cache when tapped). */
+        public volatile int streamingDeferred = 0;
+        /** fetchStreamingBook result: cache file uri to open
+         *  (never persisted as the book's local uri) and the
+         *  verified content hash. */
+        public volatile String streamingCacheUri = "";
+        public volatile String streamingHash = "";
         /** Per-book reasons a 未下載 book stayed undownloaded
          *  (《title》reason): cloud record without a book file,
          *  proven-bad cloud file skipped, 漫畫完全不同步, or a
@@ -2318,10 +2375,18 @@ public class SyncManager {
         final List<SyncCore.Tombstone> tombstones = new ArrayList<>();
         final List<Annotations.Entry> annotations = new ArrayList<>();
         final List<ReadingStats.Entry> stats = new ArrayList<>();
+        /** Classification-only comic stubs (v2.0): while
+         *  漫畫完全不同步 is on, comic progress stays local
+         *  but each held comic still leaves a hash+classification
+         *  stub in this device's progress file, so other devices
+         *  do not mistake its EPUB/MOBI/PDF cloud file for a
+         *  book and download it. */
+        final List<SyncCore.Record> shelfStubs = new ArrayList<>();
         String fingerprint = "";
         boolean isEmpty() {
             return books.isEmpty() && tombstones.isEmpty()
-                    && annotations.isEmpty() && stats.isEmpty();
+                    && annotations.isEmpty() && stats.isEmpty()
+                    && shelfStubs.isEmpty();
         }
     }
 
@@ -2336,6 +2401,8 @@ public class SyncManager {
             if (!excludeComics || !SyncCore.isComicShelf(r))
                 ws.books.add(b);
         }
+        if (excludeComics)
+            ws.shelfStubs.addAll(SyncCore.shelfStubsOf(records));
         for (SyncCore.Tombstone t : store.loadTombstones())
             if (!excludeComics || !SyncCore.isComicShelf(t))
                 ws.tombstones.add(t);
@@ -2353,7 +2420,7 @@ public class SyncManager {
         for (BookStore.Book b : ws.books) writeRecords.add(b.toRecord());
         ws.fingerprint = SyncCore.progressStateFingerprint(
                 writeRecords, ws.tombstones, ws.annotations,
-                ws.stats);
+                ws.stats, ws.shelfStubs);
         return ws;
     }
 
@@ -2449,7 +2516,8 @@ public class SyncManager {
     private byte[] buildProgressBytes(List<BookStore.Book> books,
             List<SyncCore.Tombstone> tombstones,
             List<Annotations.Entry> annotations,
-            List<ReadingStats.Entry> stats) throws Exception {
+            List<ReadingStats.Entry> stats,
+            List<SyncCore.Record> shelfStubs) throws Exception {
         JSONObject out = new JSONObject();
         out.put("app", "WatermelonReader"); // kept for compatibility
         out.put("version", 2);
@@ -2477,6 +2545,15 @@ public class SyncManager {
             for (ReadingStats.Entry e : stats)
                 statArr.put(BookStore.statToJson(e));
         out.put("stats", statArr);
+        // Shelf stubs (v2.0): a separate top-level array, never
+        // entries in "books", so older versions — which read
+        // only books/deleted/annotations/stats — ignore them
+        // entirely instead of showing/downloading a phantom book.
+        JSONArray stubArr = new JSONArray();
+        if (shelfStubs != null)
+            for (SyncCore.Record stub : shelfStubs)
+                stubArr.put(BookStore.shelfStubToJson(stub));
+        out.put("shelfStubs", stubArr);
         return out.toString(2).getBytes(StandardCharsets.UTF_8);
     }
 
@@ -2675,7 +2752,7 @@ public class SyncManager {
             beginStep("關閉同步：準備本裝置進度檔…");
             byte[] bytes = buildProgressBytes(
                     ws.books, ws.tombstones, ws.annotations,
-                    ws.stats);
+                    ws.stats, ws.shelfStubs);
             String ownName = ownProgressFileName();
             String rootDocId =
                     DocumentsContract.getTreeDocumentId(tree);
@@ -2753,6 +2830,7 @@ public class SyncManager {
     private void syncNowLocked(ProgressListener progress,
                                Result result) throws Exception {
         final boolean excludeComics = isComicNoSync();
+        final boolean streamingMode = isStreamingMode();
         Uri tree = getFolderUri();
         if (tree == null) {
             result.status = "尚未選擇同步資料夾";
@@ -2919,6 +2997,13 @@ public class SyncManager {
             List<SyncCore.Tombstone> remoteTombstones = new ArrayList<>();
             List<Annotations.Entry> remoteAnnotations = new ArrayList<>();
             List<ReadingStats.Entry> remoteStats = new ArrayList<>();
+            // Classification-only comic stubs (v2.0), kept apart
+            // from remoteRecords: they are not cloud books (the
+            // anti-shrink count must not include them) and must
+            // never be shown/downloaded on their own; plan()
+            // merges them into their book's group for shelf
+            // classification only.
+            List<SyncCore.Record> remoteStubs = new ArrayList<>();
             Child progressFile = null;
             String cloudContentFingerprint = "";
             if (!progressFiles.isEmpty()) {
@@ -2965,6 +3050,7 @@ public class SyncManager {
                                                 del.getJSONObject(i)));
                         remoteAnnotations.addAll(annotationsOf(root));
                         remoteStats.addAll(statsOf(root));
+                        remoteStubs.addAll(shelfStubsOf(root));
                         JSONArray arr = root.optJSONArray("books");
                         if (arr == null) continue;
                         for (int i = 0; i < arr.length(); i++)
@@ -2996,6 +3082,7 @@ public class SyncManager {
                 // (hash / legacy / cloud-file records) before counting,
                 // so diagnostics are stable across syncs.
                 remoteRecords.addAll(SyncCore.dedupe(allRemote));
+                remoteStubs = SyncCore.dedupe(remoteStubs);
                 Collections.sort(rawContents);
                 cloudContentFingerprint = SyncCore.sha256Hex(
                         String.join("\n--\n", rawContents)
@@ -3076,12 +3163,34 @@ public class SyncManager {
             List<String> cloudNames = new ArrayList<>(cloudFileByName.keySet());
             result.cloudFiles = cloudNames.size();
 
+            // Reading stats first: orphan classification below
+            // reads them. Union merge, same device+date+book
+            // keeps max seconds (no double count). Comic stats
+            // import even under 漫畫完全不同步 (Kang).
+            List<ReadingStats.Entry> allStats =
+                    new ArrayList<>(store.loadStats());
+            allStats.addAll(remoteStats);
+            List<ReadingStats.Entry> mergedStats =
+                    ReadingStats.merge(allStats);
+            mergedStats.removeIf(e ->
+                    BookFormats.isSystemLogFile(e.title));
+
             // Cloud files with no progress-JSON entry (upload wrote the
             // file but not the JSON, JSON lost, ...) must still download.
+            // Under 漫畫完全不同步 a leftover EPUB/MOBI/PDF comic
+            // file is exactly such an orphan with no classification
+            // in any progress record; merged stats (which sync even
+            // for comics) restore its shelf by hash prefix, and a
+            // shelf stub from a device holding the comic classifies
+            // it in plan() even when it was never read. Stubs in
+            // `known` do not account for the file (orphanRecords
+            // skips them), so the orphan is still synthesised and
+            // grouped with its stub.
             List<SyncCore.Record> known = new ArrayList<>(localRecords);
             known.addAll(remoteRecords);
-            List<SyncCore.Record> orphans =
-                    SyncCore.orphanRecords(cloudNames, known);
+            known.addAll(remoteStubs);
+            List<SyncCore.Record> orphans = SyncCore.orphanRecords(
+                    cloudNames, known, mergedStats);
             for (SyncCore.Record orphan : orphans) {
                 Child cloud = cloudFileByName.get(orphan.cloudFile);
                 if (cloud != null) {
@@ -3104,7 +3213,8 @@ public class SyncManager {
             // indirectly. Local comic tombstones are kept (they
             // just never leave this device while the switch is on).
             for (SyncCore.Tombstone t : remoteTombstones)
-                if (!excludeComics || !SyncCore.isComicShelf(t))
+                if (!excludeComics
+                        || !SyncCore.isComicShelf(t, known))
                     allTombstones.add(t);
             List<SyncCore.Tombstone> mergedTombstones =
                     SyncCore.mergeTombstones(allTombstones);
@@ -3119,26 +3229,30 @@ public class SyncManager {
                     allAnnotations.add(e);
             List<Annotations.Entry> mergedAnnotations =
                     Annotations.merge(allAnnotations);
-            // Reading stats: union merge, same device+date+book
-            // keeps max seconds (no double count). Comic stats
-            // import even under 漫畫完全不同步 (Kang).
-            List<ReadingStats.Entry> allStats =
-                    new ArrayList<>(store.loadStats());
-            allStats.addAll(remoteStats);
-            List<ReadingStats.Entry> mergedStats =
-                    ReadingStats.merge(allStats);
-            mergedStats.removeIf(e ->
-                    BookFormats.isSystemLogFile(e.title));
+            List<SyncCore.Record> remoteForPlan =
+                    new ArrayList<>(remoteRecords);
+            remoteForPlan.addAll(remoteStubs);
             SyncCore.Plan plan = SyncCore.plan(
-                    localRecords, remoteRecords, cloudNames,
-                    mergedTombstones, excludeComics);
+                    localRecords, remoteForPlan, cloudNames,
+                    mergedTombstones, excludeComics,
+                    streamingMode);
             result.excludedComics = plan.excludedComics;
+            result.streamingDeferred =
+                    plan.streamingDeferred.size();
+            if (streamingMode)
+                result.note = appendNote(result.note,
+                        "串流模式已開啟：雲端書 "
+                        + plan.streamingDeferred.size()
+                        + " 本未下載（書櫃照常顯示，點開才抓到"
+                        + "暫存閱讀，關閉後清除）；進度／書籤／"
+                        + "畫線／統計照常同步，本機新書照常上傳");
             if (excludeComics)
                 result.note = appendNote(result.note,
                         "漫畫完全不同步已開啟：漫畫櫃 "
                         + plan.excludedComics
-                        + " 本未同步（不寫入進度檔、不上傳、"
-                        + "不下載、刪除不傳；閱讀統計時間仍同步）；"
+                        + " 本未同步（進度不上傳、不下載、刪除不傳；"
+                        + "只寫分類存根讓其他裝置認得是漫畫，"
+                        + "閱讀統計時間仍同步）；"
                         + "雲端舊漫畫只清理能確認是本機原始書庫"
                         + "漫畫的書檔，其他保留");
             result.deleted = plan.deletedTitles.size();
@@ -3592,6 +3706,16 @@ public class SyncManager {
                         : satisfiedByLocal.containsKey(r.matchKey())
                         ? satisfiedByLocal.get(r.matchKey())
                         : local != null ? local.uri : null;
+                // 串流模式 deferred book: no usable local file
+                // (a readable one would have set hasLocalFile
+                // and kept the book out of streamingDeferred),
+                // so a stale uri must not survive into the
+                // merged record — the shelf would show it as
+                // local and tapping would hit the missing-file
+                // path instead of fetching from the cloud.
+                if (streamingMode
+                        && plan.streamingDeferred.contains(r))
+                    uri = "";
                 if (downloaded != null && !downloaded.hash.isEmpty())
                     SyncCore.applyHash(r, downloaded.hash);
                 BookStore.Book mergedBook =
@@ -3604,6 +3728,13 @@ public class SyncManager {
                         : System.currentTimeMillis();
                 mergedBooks.add(mergedBook);
             }
+            // Books the write-back replan excludes as comics but
+            // that this device already holds (e.g. downloaded in
+            // this very sync before another device's stub landed):
+            // kept aside for the local library recombination.
+            List<BookStore.Book> replanExcludedLocal =
+                    new ArrayList<>();
+            int replanAllowance = 0;
             // Lost-update guard (v1.11): re-read the cloud progress
             // files right before writing. If they changed since our
             // first read, another device synced meanwhile — re-merge
@@ -3626,6 +3757,8 @@ public class SyncManager {
                             new ArrayList<>(mergedTombstones);
                     List<SyncCore.Record> freshKnown =
                             new ArrayList<>(localRecords);
+                    List<SyncCore.Record> freshStubs =
+                            new ArrayList<>();
                     for (Child pf : freshFiles) {
                         String json;
                         try {
@@ -3641,6 +3774,8 @@ public class SyncManager {
                         }
                         if (json.trim().isEmpty()) continue;
                         JSONObject freshRoot = new JSONObject(json);
+                        freshStubs.addAll(shelfStubsOf(freshRoot));
+                        freshKnown.addAll(freshStubs);
                         JSONArray del = freshRoot.optJSONArray("deleted");
                         if (del != null)
                             for (int i = 0; i < del.length(); i++) {
@@ -3648,7 +3783,8 @@ public class SyncManager {
                                         .tombstoneFromJson(
                                                 del.getJSONObject(i));
                                 if (!excludeComics
-                                        || !SyncCore.isComicShelf(t))
+                                        || !SyncCore.isComicShelf(
+                                                t, freshKnown))
                                     freshTombs.add(t);
                             }
                         JSONArray arr = freshRoot.optJSONArray("books");
@@ -3676,9 +3812,29 @@ public class SyncManager {
                     List<SyncCore.Record> mine = new ArrayList<>();
                     for (BookStore.Book b : mergedBooks)
                         mine.add(b.toRecord());
+                    List<SyncCore.Record> freshForPlan =
+                            SyncCore.dedupe(freshRemote);
+                    remoteStubs = SyncCore.dedupe(
+                            concatRecords(remoteStubs, freshStubs));
+                    freshForPlan.addAll(remoteStubs);
                     SyncCore.Plan replan = SyncCore.plan(
-                            mine, SyncCore.dedupe(freshRemote), cloudNames,
-                            mergedTombstones, excludeComics);
+                            mine, freshForPlan, cloudNames,
+                            mergedTombstones, excludeComics,
+                            streamingMode);
+                    replanAllowance = replan.deletedFromCloud
+                            + replan.excludedFromCloud;
+                    for (SyncCore.Record excluded
+                            : replan.excludedRecords) {
+                        BookStore.Book held =
+                                findLocal(mergedBooks, excluded);
+                        if (held == null) continue;
+                        BookStore.Book kept = BookStore.Book
+                                .fromRecord(held.toRecord(),
+                                        held.uri);
+                        kept.addedAt = held.addedAt;
+                        applyClassification(kept, excluded);
+                        replanExcludedLocal.add(kept);
+                    }
                     for (String t : replan.deletedTitles)
                         if (!result.deletedTitles.contains(t)) {
                             result.deletedTitles.add(t);
@@ -3729,7 +3885,8 @@ public class SyncManager {
             // somehow does, keep the cloud records and abort the
             // write-back instead of letting sync eat records.
             if (mergedBooks.size() < result.cloudBooks
-                    - plan.deletedFromCloud - plan.excludedFromCloud) {
+                    - plan.deletedFromCloud - plan.excludedFromCloud
+                    - replanAllowance) {
                 throw new IOException("合併後書籍數（" + mergedBooks.size()
                         + "）少於雲端紀錄數（" + result.cloudBooks
                         + "），已中止同步（未寫回雲端）以保護進度紀錄，"
@@ -3742,8 +3899,21 @@ public class SyncManager {
                     new ArrayList<>(mergedBooks);
             if (excludeComics) {
                 for (BookStore.Book b : localBooks) {
+                    if (SyncCore.isSystemLogRecord(b.toRecord()))
+                        continue;
+                    // A local copy whose comic classification is
+                    // only known from another device's stub/stats
+                    // (plan.excludedRecords) is kept aside too,
+                    // with that classification applied; its local
+                    // progress is untouched either way.
+                    SyncCore.Record excluded = null;
+                    for (SyncCore.Record e : plan.excludedRecords)
+                        if (SyncCore.sameBook(b.toRecord(), e)) {
+                            excluded = e;
+                            break;
+                        }
                     if (!SyncCore.isComicShelf(b.toRecord())
-                            || SyncCore.isSystemLogRecord(b.toRecord()))
+                            && excluded == null)
                         continue;
                     boolean represented = false;
                     for (BookStore.Book m : mergedBooks)
@@ -3752,7 +3922,21 @@ public class SyncManager {
                             represented = true;
                             break;
                         }
-                    if (!represented) localLibrary.add(b);
+                    if (!represented) {
+                        if (excluded != null)
+                            applyClassification(b, excluded);
+                        localLibrary.add(b);
+                    }
+                }
+                for (BookStore.Book kept : replanExcludedLocal) {
+                    boolean represented = false;
+                    for (BookStore.Book m : localLibrary)
+                        if (SyncCore.sameBook(kept.toRecord(),
+                                m.toRecord())) {
+                            represented = true;
+                            break;
+                        }
+                    if (!represented) localLibrary.add(kept);
                 }
             }
             store.save(localLibrary);
@@ -3761,16 +3945,34 @@ public class SyncManager {
             store.saveStats(mergedStats);
 
             stage(progress, 94, "寫回雲端…");
+            // Shelf stubs for the comics this device holds
+            // (local library after recombination, so a copy
+            // classified comic only via another device's stub
+            // now asserts it too). Learned stubs for comics not
+            // held here are NOT forwarded: the holding device's
+            // own file is the stub's home, so reclassifying or
+            // deleting the comic there retires the stub instead
+            // of a forwarded copy classifying it forever.
+            List<SyncCore.Record> writeStubs = new ArrayList<>();
+            if (excludeComics) {
+                List<SyncCore.Record> heldRecords =
+                        new ArrayList<>();
+                for (BookStore.Book b : localLibrary)
+                    heldRecords.add(b.toRecord());
+                writeStubs = SyncCore.shelfStubsOf(heldRecords);
+            }
+            List<SyncCore.Record> knownForAnnotations =
+                    new ArrayList<>(localRecords);
+            knownForAnnotations.addAll(remoteRecords);
+            knownForAnnotations.addAll(remoteStubs);
             // Write-back set: comic tombstones/annotations never
             // leave this device while the switch is on.
             List<SyncCore.Tombstone> writeTombstones =
                     new ArrayList<>();
             for (SyncCore.Tombstone t : mergedTombstones)
-                if (!excludeComics || !SyncCore.isComicShelf(t))
+                if (!excludeComics || !SyncCore.isComicShelf(
+                        t, knownForAnnotations))
                     writeTombstones.add(t);
-            List<SyncCore.Record> knownForAnnotations =
-                    new ArrayList<>(localRecords);
-            knownForAnnotations.addAll(remoteRecords);
             List<Annotations.Entry> writeAnnotations =
                     new ArrayList<>();
             for (Annotations.Entry e : mergedAnnotations)
@@ -3787,7 +3989,8 @@ public class SyncManager {
                 if (t.isDeleted()) hasEffectiveTombstone = true;
             if (mergedBooks.isEmpty() && !hasEffectiveTombstone
                     && writeAnnotations.isEmpty()
-                    && writeStats.isEmpty()) {
+                    && writeStats.isEmpty()
+                    && writeStubs.isEmpty()) {
                 // Nothing anywhere: do not create/write a progress
                 // JSON. If the cloud listing was wrong (provider
                 // returned empty), writing an empty JSON here could
@@ -3828,7 +4031,8 @@ public class SyncManager {
                 }
             }
             byte[] bytes = buildProgressBytes(mergedBooks,
-                    writeTombstones, writeAnnotations, writeStats);
+                    writeTombstones, writeAnnotations, writeStats,
+                    writeStubs);
             long writeStartedAt = System.currentTimeMillis();
             Uri progressUri = writeProgressAtomically(tree, rootDocId,
                     ownName, bytes, progressFiles, result, "");
@@ -3838,10 +4042,10 @@ public class SyncManager {
             // duplicate file or serve a stale copy; either way the
             // user must not see a false "同步成功". One retry after a
             // short wait covers provider propagation lag.
-            String verifyError = verifyProgressWrite(progressUri, mergedBooks, writeTombstones);
+            String verifyError = verifyProgressWrite(progressUri, mergedBooks, writeTombstones, writeStubs);
             if (verifyError != null) {
                 sleepCancellable(1500L, "等待雲端進度檔寫入生效…");
-                verifyError = verifyProgressWrite(progressUri, mergedBooks, writeTombstones);
+                verifyError = verifyProgressWrite(progressUri, mergedBooks, writeTombstones, writeStubs);
             }
             if (verifyError != null)
                 throw new IOException("雲端進度檔寫回驗證失敗（本機進度已保存，"
@@ -3862,7 +4066,8 @@ public class SyncManager {
                 rememberWrittenState(
                         SyncCore.progressStateFingerprint(
                                 writtenRecords, writeTombstones,
-                                writeAnnotations, writeStats),
+                                writeAnnotations, writeStats,
+                                writeStubs),
                         tree, writtenDocId);
             }
             // v1.12 listing confirmation: reading back through the
@@ -3965,6 +4170,11 @@ public class SyncManager {
                     sb.append("雲端有進度紀錄但沒有書籍檔"
                             + "（上傳裝置可能未成功上傳書檔，"
                             + "請在該裝置再同步一次）");
+                else if (streamingMode
+                        && result.streamingDeferred > 0)
+                    sb.append("串流模式開啟中，雲端書 "
+                            + result.streamingDeferred
+                            + " 本留在雲端，點開才抓到暫存閱讀");
                 else
                     sb.append("雲端的書都已在本機");
             }
@@ -4082,9 +4292,60 @@ public class SyncManager {
         return out;
     }
 
+    /** Shelf stubs from one progress JSON root; absent in files
+     *  written by older versions (which also ignore the array
+     *  when reading ours, so a stub never becomes a book). */
+    private static List<SyncCore.Record> shelfStubsOf(
+            JSONObject root) {
+        List<SyncCore.Record> out = new ArrayList<>();
+        JSONArray arr = root.optJSONArray("shelfStubs");
+        if (arr != null)
+            for (int i = 0; i < arr.length(); i++) {
+                try {
+                    SyncCore.Record stub = BookStore
+                            .shelfStubFromJson(arr.getJSONObject(i));
+                    if (stub != null) out.add(stub);
+                } catch (Exception ignored) {}
+            }
+        return out;
+    }
+
+    private static List<SyncCore.Record> concatRecords(
+            List<SyncCore.Record> a, List<SyncCore.Record> b) {
+        List<SyncCore.Record> out = new ArrayList<>(a);
+        out.addAll(b);
+        return out;
+    }
+
+    /** Apply an excluded group's shelf classification to a
+     *  locally held copy kept aside under 漫畫完全不同步.
+     *  Classification only: local progress/title/uri stand. */
+    private static void applyClassification(BookStore.Book b,
+                                            SyncCore.Record e) {
+        if (!e.shelf.isEmpty()
+                && (e.shelfUpdatedAt > b.shelfUpdatedAt
+                || (b.shelf.isEmpty()
+                && e.shelfUpdatedAt == b.shelfUpdatedAt))) {
+            b.shelf = e.shelf;
+            b.shelfUpdatedAt = e.shelfUpdatedAt;
+        }
+        b.comicFolder |= e.comicFolder;
+        if (b.sourceFolder.isEmpty())
+            b.sourceFolder = e.sourceFolder;
+        if (b.hash.isEmpty() && !e.hash.isEmpty()) {
+            b.hash = e.hash;
+            if (!SyncCore.isHashId(b.id)) {
+                if (b.legacyId.isEmpty()) b.legacyId = b.id;
+                b.id = e.hash;
+            }
+        }
+        if (b.cloudFile.isEmpty()) b.cloudFile = e.cloudFile;
+    }
+
     private String verifyProgressWrite(Uri progressUri,
                                        List<BookStore.Book> mergedBooks,
-                                       List<SyncCore.Tombstone> tombstones) {
+                                       List<SyncCore.Tombstone> tombstones,
+                                       List<SyncCore.Record> shelfStubs) {
         try {
             beginStep("讀回驗證雲端進度檔…");
             String json = readAll(progressUri);
@@ -4094,12 +4355,27 @@ public class SyncManager {
             for (int i = 0; i < arr.length(); i++)
                 back.add(BookStore.Book.fromJson(arr.getJSONObject(i))
                         .toRecord());
-            JSONArray delBack = new JSONObject(json)
-                    .optJSONArray("deleted");
+            JSONObject rootBack = new JSONObject(json);
+            JSONArray delBack = rootBack.optJSONArray("deleted");
             int delCount = delBack == null ? 0 : delBack.length();
             if (delCount < tombstones.size())
                 return "讀回刪除墓碑數 " + delCount + " 少於寫入的 "
                         + tombstones.size() + " 筆";
+            if (shelfStubs != null && !shelfStubs.isEmpty()) {
+                List<SyncCore.Record> stubsBack =
+                        shelfStubsOf(rootBack);
+                for (SyncCore.Record stub : shelfStubs) {
+                    boolean foundStub = false;
+                    for (SyncCore.Record backStub : stubsBack)
+                        if (stub.hash.equals(backStub.hash)) {
+                            foundStub = true;
+                            break;
+                        }
+                    if (!foundStub)
+                        return "讀回的進度檔缺少漫畫分類存根（"
+                                + stub.hash.substring(0, 12) + "）";
+                }
+            }
             List<SyncCore.Record> deduped = SyncCore.dedupe(back);
             if (deduped.size() < mergedBooks.size())
                 return "讀回紀錄數 " + deduped.size() + " 少於寫入的 "
@@ -4979,6 +5255,56 @@ public class SyncManager {
         return result;
     }
 
+    /** Cloud book files by bare name for a one-book operation
+     *  (single download / streaming fetch): every books/
+     *  folder including "books (1)"-style duplicates, plus
+     *  root fallback files. Read-only: no consolidation or
+     *  cleanup — tapping one book must not trigger shelf-wide
+     *  cloud housekeeping; the next full sync does that. */
+    private Map<String, Child> listCloudBookFiles(Uri tree,
+            String rootDocId) throws Exception {
+        List<Child> rootChildren = listChildren(tree, rootDocId,
+                "列舉雲端同步資料夾…");
+        Map<String, Child> cloudFileByName = new LinkedHashMap<>();
+        for (Child ch : rootChildren) {
+            if (SyncCore.isBooksDirName(ch.name)
+                    && (SyncCore.isDirectoryMime(ch.mime)
+                    || ch.mime == null || ch.mime.isEmpty())) {
+                for (Child f : listChildren(tree, ch.docId,
+                        "列舉雲端 books/ 資料夾…"))
+                    cloudFileByName.put(f.name, f);
+            } else if (ch.name.startsWith(FALLBACK_PREFIX)) {
+                cloudFileByName.put(ch.name.substring(
+                        FALLBACK_PREFIX.length()), ch);
+            }
+        }
+        return cloudFileByName;
+    }
+
+    /** The cloud file for one record: prefer a name whose
+     *  embedded hash prefix matches the record hash (the
+     *  recorded cloudFile may point at another edition), then
+     *  the recorded name, then any hash-prefix match. */
+    private static Child findCloudChild(SyncCore.Record r,
+            Map<String, Child> cloudFileByName) {
+        Child cloud = null;
+        if (r.hash.length() >= 12)
+            for (Map.Entry<String, Child> e
+                    : cloudFileByName.entrySet())
+                if (r.hash.startsWith(String.valueOf(
+                        SyncCore.hashPrefixOfCloudFile(
+                                e.getKey())))) {
+                    cloud = e.getValue();
+                    break;
+                }
+        if (cloud == null)
+            cloud = cloudFileByName.get(r.cloudFile);
+        if (cloud == null)
+            cloud = cloudFileByName.get(SyncCore.findCloudFile(
+                    r, new ArrayList<>(cloudFileByName.keySet())));
+        return cloud;
+    }
+
     private void downloadSingleBookLocked(BookStore.Book book,
             boolean force, ProgressListener progress, Result result)
             throws Exception {
@@ -4990,39 +5316,10 @@ public class SyncManager {
                 cleanupPendingTransfers(result);
                 stage(progress, 5, "連接雲端資料夾…");
                 String rootDocId = DocumentsContract.getTreeDocumentId(tree);
-                List<Child> rootChildren = listChildren(tree, rootDocId,
-                        "列舉雲端同步資料夾…");
-                Map<String, Child> cloudFileByName = new LinkedHashMap<>();
-                for (Child ch : rootChildren) {
-                    // Include "books (1)"-style duplicates: the
-                    // book may live in the renamed copy.
-                    if (SyncCore.isBooksDirName(ch.name)
-                            && (SyncCore.isDirectoryMime(ch.mime)
-                            || ch.mime == null || ch.mime.isEmpty())) {
-                        for (Child f : listChildren(tree, ch.docId,
-                                "列舉雲端 books/ 資料夾…"))
-                            cloudFileByName.put(f.name, f);
-                    } else if (ch.name.startsWith(FALLBACK_PREFIX)) {
-                        cloudFileByName.put(ch.name.substring(
-                                FALLBACK_PREFIX.length()), ch);
-                    }
-                }
+                Map<String, Child> cloudFileByName =
+                        listCloudBookFiles(tree, rootDocId);
                 SyncCore.Record r = book.toRecord();
-                Child cloud = null;
-                if (r.hash.length() >= 12)
-                    for (Map.Entry<String, Child> e
-                            : cloudFileByName.entrySet())
-                        if (r.hash.startsWith(String.valueOf(
-                                SyncCore.hashPrefixOfCloudFile(
-                                        e.getKey())))) {
-                            cloud = e.getValue();
-                            break;
-                        }
-                if (cloud == null)
-                    cloud = cloudFileByName.get(r.cloudFile);
-                if (cloud == null)
-                    cloud = cloudFileByName.get(SyncCore.findCloudFile(
-                            r, new ArrayList<>(cloudFileByName.keySet())));
+                Child cloud = findCloudChild(r, cloudFileByName);
                 if (cloud == null) {
                     result.downloadFailures.add("《" + book.title
                             + "》雲端只有紀錄、沒有書檔"
@@ -5091,6 +5388,213 @@ public class SyncManager {
                 result.status = result.downloadFailures.get(0);
                 return;
             }
+    }
+
+    /** 串流模式 tap-to-read fetch: download just this book
+     *  into the app cache dir (streaming/) and return its
+     *  file uri in Result.streamingCacheUri. Nothing is
+     *  persisted as a local book: the store record keeps no
+     *  uri, progress sync is untouched, and the caller deletes
+     *  the cache copy when the book is closed (clearStreaming
+     *  Cache). The whole book is fetched before opening —
+     *  SAF gives no range-read guarantee (Drive may download
+     *  the whole file behind openInputStream anyway), so this
+     *  first version is honest whole-book-to-cache, not page
+     *  streaming. Known-bad cloud files behave exactly like
+     *  single download (marked, skipped, force retries).
+     *  Blocking; call from a background thread. */
+    public Result fetchStreamingBook(SyncHandle handle,
+            BookStore.Book book, boolean force,
+            ProgressListener progress) {
+        Result result = new Result();
+        executeSyncOperation(handle, progress, false, false, result,
+                () -> fetchStreamingBookLocked(
+                        book, force, progress, result));
+        if ((result.cancelled || result.timedOut || result.busy)
+                && result.downloadFailures.isEmpty()
+                && result.status != null && !result.status.isEmpty())
+            result.downloadFailures.add(result.status);
+        return result;
+    }
+
+    private void fetchStreamingBookLocked(BookStore.Book book,
+            boolean force, ProgressListener progress, Result result)
+            throws Exception {
+        try {
+            String unsupported = SyncCore
+                    .streamingUnsupportedReason(book.format);
+            if (unsupported != null) {
+                result.downloadFailures.add("《" + book.title
+                        + "》" + unsupported);
+                result.status = result.downloadFailures.get(0);
+                return;
+            }
+            Uri tree = getFolderUri();
+            if (tree == null) throw new IOException(
+                    "尚未選擇同步資料夾");
+            stage(progress, 3, "清理上次未完成的傳輸暫存檔…");
+            cleanupPendingTransfers(result);
+            stage(progress, 5, "連接雲端資料夾…");
+            String rootDocId =
+                    DocumentsContract.getTreeDocumentId(tree);
+            Map<String, Child> cloudFileByName =
+                    listCloudBookFiles(tree, rootDocId);
+            SyncCore.Record r = book.toRecord();
+            Child cloud = findCloudChild(r, cloudFileByName);
+            if (cloud == null) {
+                result.downloadFailures.add("《" + book.title
+                        + "》雲端只有紀錄、沒有書檔"
+                        + "（請在有這本書的裝置同步上傳，"
+                        + "或確認兩台選的是同一個雲端資料夾）");
+                result.status = result.downloadFailures.get(0);
+                return;
+            }
+            Set<String> bad = loadBadCloudFiles();
+            boolean knownBad = SyncCore.isBadCloudFile(bad, r.hash,
+                    cloud.name, cloud.size, cloud.modified)
+                    || SyncCore.cloudFileHashMismatch(
+                            r.hash, cloud.name);
+            if (knownBad && !force) {
+                result.downloadFailures.add("《" + book.title
+                        + "》雲端檔損壞（內容與紀錄不一致），"
+                        + "已標記跳過不再自動重試；"
+                        + "請在上傳裝置重新同步修復，"
+                        + "或強制重新抓取");
+                result.status = result.downloadFailures.get(0);
+                return;
+            }
+            if (knownBad) {
+                bad.remove(SyncCore.badCloudFileKey(r.hash,
+                        cloud.name, cloud.size, cloud.modified));
+                saveBadCloudFiles(bad);
+            }
+            stage(progress, 10, "抓取《" + book.title + "》到暫存…");
+            Downloaded fetched;
+            try {
+                fetched = fetchBookToStreamingCache(
+                        r, cloud, progress, result);
+            } catch (HashMismatchException e) {
+                if (operationCancelled()) throw e;
+                bad.add(SyncCore.badCloudFileKey(r.hash,
+                        cloud.name, cloud.size, cloud.modified));
+                saveBadCloudFiles(bad);
+                throw e;
+            }
+            // Identity only: fill hash/cloudFile on the record
+            // so progress/annotations key correctly. The uri
+            // is NOT stored — BookStore would strip a cache uri
+            // anyway, but not writing it is the primary rule.
+            if (!fetched.hash.isEmpty()
+                    && book.hash.isEmpty()) {
+                List<BookStore.Book> books = store.load();
+                for (BookStore.Book b : books) {
+                    if (!SyncCore.sameBook(b.toRecord(), r))
+                        continue;
+                    if (b.hash.isEmpty()) b.hash = fetched.hash;
+                    if (b.cloudFile.isEmpty())
+                        b.cloudFile = cloud.name;
+                }
+                store.save(books);
+                book.hash = fetched.hash;
+            }
+            if (book.cloudFile.isEmpty())
+                book.cloudFile = cloud.name;
+            result.streamingCacheUri = fetched.uri;
+            result.streamingHash = fetched.hash;
+            result.downloaded = 1;
+            result.ok = true;
+            result.status = "已抓取《" + book.title + "》到暫存";
+            stage(progress, 100, result.status);
+        } catch (HashMismatchException e) {
+            if (operationCancelled()) throw e;
+            result.downloadFailures.add("《" + book.title
+                    + "》雲端檔損壞（抓取內容與紀錄不一致，"
+                    + "已刪除暫存）；請在上傳裝置重新同步修復雲端檔");
+            result.status = result.downloadFailures.get(0);
+        } catch (Exception e) {
+            if (operationCancelled()) throw e;
+            result.downloadFailures.add("《" + book.title
+                    + "》抓取失敗：" + e.getMessage());
+            result.status = result.downloadFailures.get(0);
+        }
+    }
+
+    /** Fetch one cloud book into cache/streaming/<hash>.<ext>:
+     *  temp name + hash verify + rename, same discipline as a
+     *  real download, but the destination is disposable cache
+     *  and any previous streamed book is cleared first (only
+     *  one streamed book exists at a time). A complete,
+     *  hash-verified copy left by a crash is reused instead of
+     *  re-fetching; a size/hash mismatch is deleted and
+     *  re-fetched. Space check is best-effort: cache dirs can
+     *  be purged by the system under pressure, which surfaces
+     *  as a reader open failure, never data loss. */
+    private Downloaded fetchBookToStreamingCache(SyncCore.Record r,
+            Child cloud, ProgressListener progress, Result result)
+            throws Exception {
+        File dir = streamingCacheDir();
+        String name = SyncCore.streamingCacheFileName(r);
+        clearStreamingCache(name);
+        File dest = new File(dir, name);
+        if (dest.isFile() && dest.length() > 0
+                && (r.size <= 0 || dest.length() == r.size)) {
+            String existing;
+            beginStep("檢查暫存書籍《" + r.title + "》…");
+            try (InputStream is = new FileInputStream(dest)) {
+                existing = hashStream(is);
+            }
+            if (r.hash.isEmpty() || r.hash.equals(existing)) {
+                Downloaded d = new Downloaded();
+                d.uri = Uri.fromFile(dest).toString();
+                d.hash = existing;
+                return d;
+            }
+            dest.delete();
+        } else if (dest.exists()) {
+            dest.delete();
+        }
+        long need = cloud.size > 0 ? cloud.size : r.size;
+        if (need > 0 && dir.getUsableSpace() > 0
+                && dir.getUsableSpace() < need)
+            throw new IOException("裝置暫存空間不足（需要約 "
+                    + mb(need) + "），請清出空間或改用單本下載");
+        File tmp = new File(dir, tempTransferName(name,
+                TEMP_MARKER_DOWNLOADING));
+        registerPendingCleanup(Uri.fromFile(tmp));
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        beginStep("開啟雲端書檔《" + r.title + "》…");
+        try (InputStream is = openIn(cloud.uri);
+             OutputStream os = new FileOutputStream(tmp)) {
+            copyStream(is, os, need, md, progress, 10, 95,
+                    "抓取《" + r.title + "》到暫存");
+        } catch (Exception e) {
+            if (!operationCancelled()) {
+                tmp.delete();
+                clearPendingCleanup(Uri.fromFile(tmp));
+            }
+            throw e;
+        }
+        String fetchedHash = hexOf(md.digest());
+        if (!r.hash.isEmpty() && !r.hash.equals(fetchedHash)) {
+            tmp.delete();
+            clearPendingCleanup(Uri.fromFile(tmp));
+            throw new HashMismatchException();
+        }
+        beginStep("完成暫存抓取《" + r.title + "》…");
+        checkpoint();
+        if (dest.exists()) dest.delete();
+        if (!tmp.renameTo(dest)) {
+            tmp.delete();
+            clearPendingCleanup(Uri.fromFile(tmp));
+            throw new IOException("無法存入暫存");
+        }
+        clearPendingCleanup(Uri.fromFile(tmp));
+        checkpoint();
+        heartbeat();
+        Downloaded d = new Downloaded();
+        d.uri = Uri.fromFile(dest).toString();
+        d.hash = fetchedHash;
+        return d;
     }
 
     /** A downloaded book: where it landed + its verified content hash

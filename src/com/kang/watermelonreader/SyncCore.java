@@ -67,6 +67,18 @@ public final class SyncCore {
         public boolean hasLocalFile = false;
         /** Local file could not be read (set by the Android layer). */
         public boolean localUnreadable = false;
+        /** Classification-only shelf stub (v2.0): hash + shelf
+         *  classification, no title/progress/size. Written in the
+         *  progress JSON's separate "shelfStubs" array while
+         *  漫畫完全不同步 is on, so other devices can tell an
+         *  EPUB/MOBI/PDF cloud orphan is a comic without the
+         *  comic's progress ever syncing. Old versions read only
+         *  books/deleted/annotations/stats and ignore the array
+         *  entirely, so a stub can never appear as a book there.
+         *  A stub-only group never enters Plan.merged, downloads
+         *  or noCloudFile; merged with a real record/orphan it
+         *  only contributes classification. */
+        public boolean stub = false;
 
         public Record copy() {
             Record r = new Record();
@@ -80,6 +92,7 @@ public final class SyncCore {
             r.sourceFolder = sourceFolder;
             r.comicFolder = comicFolder;
             r.hasLocalFile = hasLocalFile; r.localUnreadable = localUnreadable;
+            r.stub = stub;
             return r;
         }
 
@@ -140,11 +153,28 @@ public final class SyncCore {
          *  per-book download prompts; count alone hid why a
          *  tapped 未下載 comic never arrived). */
         public final List<String> excludedTitles = new ArrayList<>();
+        /** Merged records of the excluded comic groups, so the
+         *  caller can recombine a locally held copy into the
+         *  local library with the group's classification
+         *  applied (a local EPUB whose comic classification is
+         *  only known from another device's stub/stats would
+         *  otherwise vanish from the shelf while excluded).
+         *  Local progress is NOT taken from these: the caller
+         *  keeps its own copy's progress. */
+        public final List<Record> excludedRecords = new ArrayList<>();
         /** Merged records with no local file AND no cloud book
          *  file: sync cannot download these (cloud holds only
          *  the progress record). Previously silent, so a tapped
          *  未下載 book just stayed 未下載 after 同步完成. */
         public final List<Record> noCloudFile = new ArrayList<>();
+        /** 串流模式: merged records whose cloud book file exists
+         *  but is deliberately NOT downloaded by this sync.
+         *  They stay in merged (shelf shows them, progress /
+         *  bookmarks / highlights / stats merge and write back
+         *  as usual); tapping one fetches just that book into
+         *  the cache dir for reading. Never a download failure. */
+        public final List<Record> streamingDeferred =
+                new ArrayList<>();
     }
 
     /**
@@ -253,6 +283,186 @@ public final class SyncCore {
         return !existingInstall;
     }
 
+    // ---------- 串流模式 (streaming reading, background vc65) ----------
+    //
+    // Per-device switch, default OFF. When on, a full sync still
+    // merges and writes back progress / bookmarks / highlights /
+    // reading stats and still UPLOADS local books the cloud does
+    // not have yet (this device may hold the only copy; stopping
+    // uploads would hide new local books from every other device
+    // and strand them if this device is lost), but it does not
+    // DOWNLOAD cloud book files: they land in
+    // Plan.streamingDeferred instead of Plan.downloads, stay in
+    // Plan.merged with no local file, and show on the shelf as
+    // 雲端 books. Tapping one fetches just that book into the
+    // app cache dir (streaming/ subdir) and opens it from there;
+    // closing the book / switching books / exiting deletes the
+    // cached copy (and its extracted-text / comic-page caches).
+    // The cached copy's uri must never be persisted as the
+    // book's local file — BookStore strips streaming-cache uris
+    // on save and load, so progress saves during reading cannot
+    // turn the temp copy into a "downloaded" book that a later
+    // sync would hash, upload from cache, or show as local.
+    // 漫畫完全不同步 is orthogonal and wins for comic-shelf
+    // books: they are excluded before streaming is considered,
+    // and tapping one keeps the existing single-book-download
+    // prompt instead of a streaming fetch (its progress would
+    // not sync back under that switch anyway).
+
+    /** Cache subdir (under the app cache dir) holding the one
+     *  book currently being streamed. Dedicated to streaming so
+     *  cleanup never touches other caches. */
+    public static final String STREAMING_CACHE_DIR = "streaming";
+
+    /** Formats that can be streamed: fetched whole into the
+     *  cache dir on tap, then opened by the existing readers
+     *  from that real file (text / EPUB / MOBI channel reads,
+     *  PDF renderer fd, CBZ/ZIP extraction). CBR/RAR and
+     *  CB7/7z are deliberately excluded in this first version:
+     *  they need whole-archive extraction on top of the fetch,
+     *  so the temp space is no better than downloading, and
+     *  the user is told to single-download instead. DOC was
+     *  never readable. Unknown/empty formats cannot stream. */
+    public static boolean isStreamingSupported(String format) {
+        if (format == null) return false;
+        switch (format.toLowerCase(Locale.ROOT)) {
+            case "txt": case "epub": case "mobi": case "azw":
+            case "azw3": case "pdf": case "cbz": case "zip":
+            case "fb2": case "docx": case "html": case "htm":
+            case "md": case "markdown": case "rtf":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** Plain-language reason a format cannot stream, or null
+     *  when it can. Shown verbatim; never a silent no-op. */
+    public static String streamingUnsupportedReason(
+            String format) {
+        if (isStreamingSupported(format)) return null;
+        String f = format == null ? "" : format.toUpperCase(
+                Locale.ROOT);
+        if ("cbr".equalsIgnoreCase(f) || "rar".equalsIgnoreCase(f)
+                || "cb7".equalsIgnoreCase(f)
+                || "7z".equalsIgnoreCase(f))
+            return "串流模式暫不支援 " + f + "：這類壓縮檔要整本"
+                    + "下載後解壓才能翻頁，暫存空間跟直接下載差不多。"
+                    + "請改用單本下載，下載後照常閱讀。";
+        if ("doc".equalsIgnoreCase(f))
+            return "DOC 格式無法開啟（串流與下載都一樣），"
+                    + "請先轉成 DOCX 或 EPUB。";
+        return "這個格式（" + (f.isEmpty() ? "未知" : f)
+                + "）不支援串流閱讀，請改用單本下載。";
+    }
+
+    /** What tapping a shelf book should do. */
+    public static final int OPEN_LOCAL = 0;
+    public static final int OPEN_FETCH_STREAM = 1;
+    public static final int OPEN_SINGLE_DOWNLOAD_PROMPT = 2;
+    public static final int OPEN_STREAM_UNSUPPORTED = 3;
+    public static final int OPEN_SYNC_DOWNLOAD = 4;
+
+    /**
+     * Tap decision for one shelf book, in precedence order:
+     * a local file always opens locally (streaming never
+     * deletes or bypasses books already on this device);
+     * a comic-shelf book under 漫畫完全不同步 keeps the
+     * existing single-book-download prompt even in streaming
+     * mode; then streaming fetch / unsupported-format dialog;
+     * otherwise the pre-streaming behaviour (full sync, then
+     * open or explain why it is still 未下載).
+     */
+    public static int streamingOpenAction(boolean hasLocalFile,
+            boolean streamingMode, String format,
+            boolean comicNoSync, boolean comicShelf) {
+        if (hasLocalFile) return OPEN_LOCAL;
+        if (comicNoSync && comicShelf)
+            return OPEN_SINGLE_DOWNLOAD_PROMPT;
+        if (streamingMode)
+            return isStreamingSupported(format)
+                    ? OPEN_FETCH_STREAM : OPEN_STREAM_UNSUPPORTED;
+        return OPEN_SYNC_DOWNLOAD;
+    }
+
+    /** Shelf meta suffix for a book with no local file: 雲端 in
+     *  streaming mode (tap to read), 未下載 otherwise. A local
+     *  book gets no suffix either way. */
+    public static String cloudShelfSuffix(boolean hasLocalFile,
+                                          boolean streamingMode) {
+        if (hasLocalFile) return "";
+        return streamingMode ? "・雲端" : "・未下載";
+    }
+
+    /** Cache file name for a streamed book: content hash when
+     *  known (stable, collision-free), else the cloud file's
+     *  embedded hash prefix (orphan records), else the legacy
+     *  title+size id. Always carries the real extension so the
+     *  existing readers dispatch on format as usual. */
+    public static String streamingCacheFileName(Record r) {
+        String format = r == null || r.format == null
+                || r.format.isEmpty() ? "bin"
+                : r.format.toLowerCase(Locale.ROOT);
+        if (r != null && isHashId(r.hash))
+            return r.hash + "." + format;
+        if (r != null && isHashId(r.id))
+            return r.id + "." + format;
+        String prefix = r == null ? null
+                : hashPrefixOfCloudFile(r.cloudFile);
+        if (prefix != null) return "cloud-" + prefix + "." + format;
+        String legacy = r == null ? "unknown"
+                : r.effectiveLegacyId();
+        return "legacy-" + legacy + "." + format;
+    }
+
+    /** Is this uri a streaming-cache temp copy? Matches the
+     *  dedicated cache subdir as a path segment sequence, so a
+     *  user folder that merely contains "streaming" elsewhere
+     *  (e.g. /Books/streaming/novel.epub in the original
+     *  library, with no cache segment before it) is untouched.
+     *  Android cache dirs end in /cache (internal) or
+     *  /cache/... variants; both contain "/cache/streaming/". */
+    public static boolean isStreamingCacheUri(String uri) {
+        return uri != null && uri.contains(
+                "/cache/" + STREAMING_CACHE_DIR + "/");
+    }
+
+    /** Does this file name look like one of ours inside the
+     *  streaming cache dir (final cache copy or an interrupted
+     *  fetch temp)? Cleanup only ever deletes these names, so
+     *  a foreign file dropped in the dir is left alone. */
+    public static boolean isStreamingCacheName(String name) {
+        if (name == null || name.isEmpty()) return false;
+        if (name.contains(".habao-downloading-")) return true;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        if (isHashId(base)) return true;
+        if (base.startsWith("cloud-")
+                && base.length() == 6 + 12) return true;
+        return base.startsWith("legacy-") && base.length() > 7;
+    }
+
+    /**
+     * Streaming-cache cleanup plan: given the file names in
+     * the streaming cache dir and the one name to keep (the
+     * book being read right now, or null/"" to clear all),
+     * which names to delete. Only our own cache names are
+     * ever listed; the kept book and foreign files stay.
+     * Used on book close/switch/exit (keep nothing), at app
+     * start (crash leftover, keep nothing) and before a fetch
+     * (keep the incoming book, drop the previous one).
+     */
+    public static List<String> streamingCacheCleanup(
+            List<String> names, String keepName) {
+        List<String> out = new ArrayList<>();
+        if (names == null) return out;
+        for (String name : names) {
+            if (name == null || name.equals(keepName)) continue;
+            if (isStreamingCacheName(name)) out.add(name);
+        }
+        return out;
+    }
+
     /** Effective shelf is the comic shelf (manual move wins). */
     public static boolean isComicShelf(Record r) {
         return r != null && BookFormats.SHELF_COMIC.equals(
@@ -273,6 +483,87 @@ public final class SyncCore {
                         t.comicFolder));
     }
 
+    /** Comic-shelf tombstone, also consulting known records /
+     *  shelf stubs: an EPUB comic deleted on a device that never
+     *  recorded its classification leaves a tombstone that looks
+     *  like a book, but another device's stub proves it is a
+     *  comic, so its deletion must not propagate while
+     *  漫畫完全不同步 is on. A manual shelf on the tombstone
+     *  itself always wins over the known records. */
+    public static boolean isComicShelf(Tombstone t,
+                                       List<Record> known) {
+        if (t == null) return false;
+        if (!t.shelf.isEmpty() || t.comicFolder
+                || BookFormats.isComic(t.format))
+            return isComicShelf(t);
+        if (known != null) {
+            Record probe = t.toRecord();
+            return knownComicShelf(probe, known);
+        }
+        return false;
+    }
+
+    /**
+     * Classification-only stub for a comic-shelf record, or null
+     * when the record is not on the comic shelf or its content
+     * hash is not known yet (a stub keys on the hash alone, so
+     * an unhashed comic gets its stub after the next full sync
+     * hashes it). Only hash + classification travel: no title,
+     * size, cloud file name or progress.
+     */
+    public static Record shelfStubOf(Record r) {
+        if (r == null || r.stub || isSystemLogRecord(r)) return null;
+        if (!isComicShelf(r)) return null;
+        String hash = !r.hash.isEmpty() ? r.hash
+                : isHashId(r.id) ? r.id : "";
+        if (!isHashId(hash)) return null;
+        Record stub = new Record();
+        stub.stub = true;
+        stub.id = hash;
+        stub.hash = hash;
+        stub.format = r.format == null ? "" : r.format;
+        stub.shelf = r.shelf == null ? "" : r.shelf;
+        stub.shelfUpdatedAt = r.shelfUpdatedAt;
+        stub.comicFolder = r.comicFolder;
+        stub.sourceFolder = r.sourceFolder == null
+                ? "" : r.sourceFolder;
+        return stub;
+    }
+
+    /** Stubs for every comic-shelf record in the list (the
+     *  write set while 漫畫完全不同步 is on), deduplicated by
+     *  hash with classification merged like any record group. */
+    public static List<Record> shelfStubsOf(List<Record> records) {
+        List<Record> stubs = new ArrayList<>();
+        if (records != null)
+            for (Record r : records) {
+                Record stub = shelfStubOf(r);
+                if (stub != null) stubs.add(stub);
+            }
+        return dedupe(stubs);
+    }
+
+    /** Comic classification from every known record matching
+     *  the probe (real records, orphans and shelf stubs alike).
+     *  First-match would let an unclassified orphan shadow the
+     *  stub behind it, so all matches vote: comic wins unless
+     *  a manual book-shelf move is newer than every comic
+     *  classification. */
+    private static boolean knownComicShelf(Record probe,
+                                           List<Record> known) {
+        long comicAt = -1;
+        long bookManualAt = -1;
+        for (Record r : known) {
+            if (r == null || !sameBook(probe, r)) continue;
+            if (isComicShelf(r))
+                comicAt = Math.max(comicAt, r.shelfUpdatedAt);
+            else if (BookFormats.SHELF_BOOK.equals(r.shelf))
+                bookManualAt = Math.max(bookManualAt,
+                        r.shelfUpdatedAt);
+        }
+        return comicAt >= 0 && comicAt >= bookManualAt;
+    }
+
     /** Is this bookmark/highlight for a comic-shelf book? Uses
      *  the entry's own shelf when recorded; legacy entries fall
      *  back to matching a known book, then to the format rule. */
@@ -289,8 +580,10 @@ public final class SyncCore {
             probe.id = !e.hash.isEmpty() ? e.hash : e.legacyId;
             probe.title = e.title; probe.format = e.format;
             probe.size = e.size;
+            boolean anyMatch = false;
             for (Record r : known)
-                if (sameBook(probe, r)) return isComicShelf(r);
+                if (r != null && sameBook(probe, r)) anyMatch = true;
+            if (anyMatch) return knownComicShelf(probe, known);
         }
         return BookFormats.isComic(e.format);
     }
@@ -433,6 +726,15 @@ public final class SyncCore {
             List<Record> records, List<Tombstone> tombstones,
             List<Annotations.Entry> annotations,
             List<ReadingStats.Entry> stats) {
+        return progressStateFingerprint(records, tombstones,
+                annotations, stats, null);
+    }
+
+    public static String progressStateFingerprint(
+            List<Record> records, List<Tombstone> tombstones,
+            List<Annotations.Entry> annotations,
+            List<ReadingStats.Entry> stats,
+            List<Record> shelfStubs) {
         List<String> lines = new ArrayList<>();
         if (records != null) for (Record r : records) {
             if (r == null) continue;
@@ -487,6 +789,15 @@ public final class SyncCore {
             fpField(sb, e.sourceFolder);
             fpField(sb, e.comicFolder);
             fpField(sb, e.seconds);
+            lines.add(sb.toString());
+        }
+        if (shelfStubs != null) for (Record r : shelfStubs) {
+            if (r == null) continue;
+            StringBuilder sb = new StringBuilder("C;");
+            fpField(sb, r.hash); fpField(sb, r.format);
+            fpField(sb, r.shelf); fpField(sb, r.shelfUpdatedAt);
+            fpField(sb, r.comicFolder);
+            fpField(sb, r.sourceFolder);
             lines.add(sb.toString());
         }
         java.util.Collections.sort(lines);
@@ -1007,9 +1318,38 @@ public final class SyncCore {
      * this, orphaned cloud files were invisible and never downloaded.
      * The full hash is unknown until download, so hash stays empty and
      * the caller fills it in from the downloaded bytes.
+     *
+     * Shelf stubs in `known` do NOT account for a cloud file: the
+     * orphan must still be synthesised so that (a) with
+     * 漫畫完全不同步 on, plan() can exclude the orphan+stub group
+     * instead of downloading it, and (b) with the switch off, the
+     * comic still downloads normally with the stub's classification.
      */
     public static List<Record> orphanRecords(List<String> cloudFiles,
                                              List<Record> known) {
+        return orphanRecords(cloudFiles, known, null);
+    }
+
+    /**
+     * As above, additionally recovering the orphan's shelf
+     * classification from reading-stats entries (v2.0, Kang:
+     * device C downloaded 38 EPUB/MOBI/PDF comics). While
+     * 漫畫完全不同步 is on, comic progress records are never
+     * written to the cloud, so a comic file left in books/ is an
+     * orphan whose only classification evidence used to be its
+     * extension — and EPUB/MOBI/PDF comics look exactly like
+     * books. Reading stats DO sync under the switch (only the
+     * seconds travel) and each entry carries shelf/comicFolder,
+     * so matching the cloud file's hash prefix against stats
+     * hashes restores the classification before plan() decides.
+     * No stats entry (never read, or read before stats existed)
+     * leaves the orphan classified by format alone, as before;
+     * the shelf stub written by a device holding the comic is
+     * the other half of the fix.
+     */
+    public static List<Record> orphanRecords(List<String> cloudFiles,
+                                             List<Record> known,
+                                             List<ReadingStats.Entry> stats) {
         List<Record> orphans = new ArrayList<>();
         if (cloudFiles == null) return orphans;
         for (String name : cloudFiles) {
@@ -1019,6 +1359,7 @@ public final class SyncCore {
             boolean accounted = false;
             if (known != null) {
                 for (Record r : known) {
+                    if (r == null || r.stub) continue;
                     if (name.equals(r.cloudFile)
                             || (r.hash.length() >= 12
                             && prefix.equals(r.hash.substring(0, 12)))) {
@@ -1037,9 +1378,53 @@ public final class SyncCore {
             r.format = dot > 0 ? name.substring(dot + 1)
                     .toLowerCase(Locale.ROOT) : "";
             r.hasLocalFile = false;
+            applyStatsClassification(r, prefix, stats);
             orphans.add(r);
         }
         return orphans;
+    }
+
+    /** Fill an orphan's shelf/comicFolder/sourceFolder (and a
+     *  fuller title) from stats entries whose hash starts with
+     *  the cloud file's hash prefix. Manual shelf: the entry
+     *  with the newest date wins; a same-date conflict resolves
+     *  to comic, so an ambiguous orphan is kept off a
+     *  漫畫完全不同步 device rather than downloaded (a shelf
+     *  stub or real record with a shelfUpdatedAt still outranks
+     *  this guess in mergeGroup). comicFolder is OR-ed, matching
+     *  every other merge in this file. */
+    private static void applyStatsClassification(
+            Record orphan, String hashPrefix,
+            List<ReadingStats.Entry> stats) {
+        if (stats == null) return;
+        String bestShelf = "";
+        String bestDate = "";
+        for (ReadingStats.Entry e : stats) {
+            if (e == null || e.hash == null
+                    || e.hash.length() < 12
+                    || !e.hash.startsWith(hashPrefix)) continue;
+            orphan.comicFolder |= e.comicFolder;
+            if (orphan.sourceFolder.isEmpty()
+                    && e.sourceFolder != null
+                    && !e.sourceFolder.isEmpty())
+                orphan.sourceFolder = e.sourceFolder;
+            if (e.title != null
+                    && e.title.length() > orphan.title.length())
+                orphan.title = e.title;
+            String shelf = e.shelf == null ? "" : e.shelf;
+            if (!BookFormats.SHELF_BOOK.equals(shelf)
+                    && !BookFormats.SHELF_COMIC.equals(shelf))
+                continue;
+            String date = e.date == null ? "" : e.date;
+            if (bestShelf.isEmpty()
+                    || date.compareTo(bestDate) > 0
+                    || (date.equals(bestDate)
+                    && BookFormats.SHELF_COMIC.equals(shelf))) {
+                bestShelf = shelf;
+                bestDate = date;
+            }
+        }
+        if (!bestShelf.isEmpty()) orphan.shelf = bestShelf;
     }
 
     // ---------- merge + transfer planning (v1.10 union merge) ----------
@@ -1179,9 +1564,16 @@ public final class SyncCore {
             if (r.textLen > m.textLen) m.textLen = r.textLen;
             if (r.pdfTotal > m.pdfTotal) m.pdfTotal = r.pdfTotal;
             // Manual shelf: newest manual move wins, regardless of
-            // which copy won the reading-progress merge.
+            // which copy won the reading-progress merge. A winner
+            // with no manual shelf at all also takes another
+            // copy's shelf at the same timestamp (shelf stubs and
+            // stats-classified orphans carry shelfUpdatedAt 0 when
+            // the move predates the field; without this their
+            // classification would be dropped in the merge).
             if (!r.shelf.isEmpty()
-                    && r.shelfUpdatedAt > m.shelfUpdatedAt) {
+                    && (r.shelfUpdatedAt > m.shelfUpdatedAt
+                    || (m.shelf.isEmpty()
+                    && r.shelfUpdatedAt == m.shelfUpdatedAt))) {
                 m.shelf = r.shelf;
                 m.shelfUpdatedAt = r.shelfUpdatedAt;
             }
@@ -1223,6 +1615,11 @@ public final class SyncCore {
             }
         }
         if (m.hasLocalFile) m.localUnreadable = false;
+        // A group is a stub only when every member is one; any
+        // real record/orphan makes the merged record a real book
+        // that merely borrowed the stub's classification.
+        m.stub = true;
+        for (Record r : group) if (!r.stub) m.stub = false;
         if (!m.hash.isEmpty()) {
             if (m.legacyId.isEmpty() && !m.id.isEmpty()
                     && !isHashId(m.id) && !m.id.startsWith("cloud:"))
@@ -1349,7 +1746,11 @@ public final class SyncCore {
      * no part in sync at all — not in the merged write-back set,
      * never uploaded, never downloaded (cloud records and orphan
      * cloud files alike), and comic deletion tombstones neither
-     * suppress books nor delete cloud files. Existing cloud
+     * suppress books nor delete cloud files. Classification
+     * may come from a shelf stub or stats-classified orphan
+     * (v2.0) merged into the group; a stub-only group (no local
+     * book, no cloud record, no cloud file) is never merged,
+     * shown or downloaded, switch on or off. Existing cloud
      * comics are handled only by planCloudComicCleanup (narrow:
      * original-library comics positively identified by hash). The caller keeps
      * local comic records aside and recombines them into the
@@ -1359,15 +1760,46 @@ public final class SyncCore {
                             List<String> cloudFiles,
                             List<Tombstone> tombstones,
                             boolean excludeComics) {
+        return plan(local, remote, cloudFiles, tombstones,
+                excludeComics, false);
+    }
+
+    /**
+     * Plan with 串流模式: when streamingMode is on, a merged
+     * book with no local file but a cloud book file goes to
+     * Plan.streamingDeferred instead of Plan.downloads — the
+     * sync downloads no book files at all, while merged,
+     * progress merge, uploads of local-only books, tombstones
+     * and noCloudFile behave exactly as without the switch.
+     * Uploads deliberately keep the old behaviour (see the
+     * streaming section above): only downloads stop, so a
+     * streaming device can still contribute new local books
+     * and never affects what other devices receive. With
+     * excludeComics also on, comic-shelf groups are excluded
+     * first and never reach streamingDeferred.
+     */
+    public static Plan plan(List<Record> local, List<Record> remote,
+                            List<String> cloudFiles,
+                            List<Tombstone> tombstones,
+                            boolean excludeComics,
+                            boolean streamingMode) {
         Plan plan = new Plan();
+        List<Record> all = new ArrayList<>();
+        List<Boolean> isRemote = new ArrayList<>();
+        for (Record r : local) { all.add(r); isRemote.add(false); }
+        for (Record r : remote) { all.add(r); isRemote.add(true); }
         List<Tombstone> tombs = mergeTombstones(tombstones);
         if (excludeComics) {
             // Comic tombstones do not propagate while the switch
             // is on: they neither suppress a book nor delete its
-            // cloud file (old cloud comics stay put).
+            // cloud file (old cloud comics stay put). Known
+            // records/stubs classify tombstones that carry no
+            // classification of their own (EPUB comic deleted on
+            // an unaware device), so the cloud-file sweep below
+            // cannot delete a stub-proven comic either.
             List<Tombstone> kept = new ArrayList<>();
             for (Tombstone t : tombs)
-                if (!isComicShelf(t)) kept.add(t);
+                if (!isComicShelf(t, all)) kept.add(t);
             tombs = kept;
         }
         // Cloud files belonging to tombstoned books must be deleted
@@ -1385,11 +1817,6 @@ public final class SyncCore {
                     plan.cloudFilesToDelete.add(name);
             }
         }
-        List<Record> all = new ArrayList<>();
-        List<Boolean> isRemote = new ArrayList<>();
-        for (Record r : local) { all.add(r); isRemote.add(false); }
-        for (Record r : remote) { all.add(r); isRemote.add(true); }
-
         for (List<Record> group : components(all)) {
             Record merged = mergeGroup(group);
             // hasLocalFile must reflect THIS device only: remote copies
@@ -1402,13 +1829,29 @@ public final class SyncCore {
                 if (isRemote.get(all.indexOf(r))) remoteGroup.add(r);
                 else localGroup.add(r);
             }
+            for (Record r : localGroup) {
+                localFile |= r.hasLocalFile;
+                localUnreadable |= r.localUnreadable;
+            }
+            merged.hasLocalFile = localFile;
+            merged.localUnreadable = !localFile && localUnreadable;
+            // Real (non-stub) remote presence, for the caller's
+            // anti-shrink accounting: stubs are not cloud books.
+            boolean remoteReal = false;
+            for (Record r : remoteGroup) if (!r.stub) remoteReal = true;
+            if (merged.stub) {
+                // Classification only, nothing behind it on this
+                // device or in the cloud listing: never shown,
+                // never downloaded, never written back as a book.
+                continue;
+            }
             if (isSystemLogRecord(merged)) {
                 // Already-imported system log: drop it from the
                 // merged library and delete its cloud file, so
                 // every device cleans up on its next sync and it
                 // is never uploaded/downloaded again.
                 plan.deletedTitles.add(merged.title);
-                if (!remoteGroup.isEmpty()) plan.deletedFromCloud++;
+                if (remoteReal) plan.deletedFromCloud++;
                 String inCloudSys = findCloudFile(merged, cloudFiles);
                 if (inCloudSys != null
                         && !plan.cloudFilesToDelete.contains(inCloudSys))
@@ -1423,7 +1866,8 @@ public final class SyncCore {
             if (excludeComics && isComicShelf(merged)) {
                 plan.excludedComics++;
                 plan.excludedTitles.add(merged.title);
-                if (!remoteGroup.isEmpty()) plan.excludedFromCloud++;
+                plan.excludedRecords.add(merged);
+                if (remoteReal) plan.excludedFromCloud++;
                 continue;
             }
             // Deletion tombstone wins over every record in the
@@ -1431,7 +1875,7 @@ public final class SyncCore {
             // the merged library and its cloud file is deleted.
             if (effectiveTombstone(tombs, merged) != null) {
                 plan.deletedTitles.add(merged.title);
-                if (!remoteGroup.isEmpty()) plan.deletedFromCloud++;
+                if (remoteReal) plan.deletedFromCloud++;
                 String inCloud = findCloudFile(merged, cloudFiles);
                 if (inCloud != null
                         && !plan.cloudFilesToDelete.contains(inCloud))
@@ -1443,15 +1887,21 @@ public final class SyncCore {
                     plan.cloudFilesToDelete.add(merged.cloudFile);
                 continue;
             }
-            for (Record r : localGroup) {
-                localFile |= r.hasLocalFile;
-                localUnreadable |= r.localUnreadable;
-            }
-            merged.hasLocalFile = localFile;
-            merged.localUnreadable = !localFile && localUnreadable;
-            if (!localGroup.isEmpty()) localWinner = progressWinner(localGroup);
-            if (!remoteGroup.isEmpty()) remoteWinner = progressWinner(remoteGroup);
-            Record winner = progressWinner(group);
+            // Progress winners consider real records only: a stub
+            // carries no progress and must not look like a cloud
+            // copy at 0% in the merge decision log.
+            List<Record> localReal = new ArrayList<>();
+            List<Record> remoteRealGroup = new ArrayList<>();
+            for (Record r : localGroup) if (!r.stub) localReal.add(r);
+            for (Record r : remoteGroup)
+                if (!r.stub) remoteRealGroup.add(r);
+            if (!localReal.isEmpty())
+                localWinner = progressWinner(localReal);
+            if (!remoteRealGroup.isEmpty())
+                remoteWinner = progressWinner(remoteRealGroup);
+            List<Record> realGroup = new ArrayList<>(localReal);
+            realGroup.addAll(remoteRealGroup);
+            Record winner = progressWinner(realGroup);
             boolean winnerIsRemote = remoteWinner != null
                     && winner == remoteWinner;
             if (winnerIsRemote && (localWinner == null
@@ -1505,7 +1955,14 @@ public final class SyncCore {
                     plan.uploads.add(merged);
                 }
             } else if (inCloud != null) {
-                plan.downloads.add(merged);
+                // 串流模式: cloud file stays in the cloud; the
+                // book shows on the shelf and is fetched to
+                // cache only when tapped. Not a failure, not
+                // noCloudFile — the file is right there.
+                if (streamingMode)
+                    plan.streamingDeferred.add(merged);
+                else
+                    plan.downloads.add(merged);
             } else if (merged.localUnreadable) {
                 plan.skipped.add(merged);
             } else {

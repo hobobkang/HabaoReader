@@ -225,13 +225,38 @@ public class BookStore {
         return SyncCore.legacyId(title, size);
     }
 
+    /** Copy for persistence with a streaming-cache uri removed.
+     *  The in-memory reading copy keeps its cache uri (the
+     *  reader is using that file right now); what lands on
+     *  disk must say "no local file", or the temp copy would
+     *  masquerade as a downloaded book after it is deleted —
+     *  shelf showing it as local, sync hashing/uploading from
+     *  cache, open failing on a missing file. Non-streaming
+     *  books are returned as-is (no copy, no behaviour change). */
+    public static Book copyForSave(Book b) {
+        if (b == null || !SyncCore.isStreamingCacheUri(b.uri))
+            return b;
+        Book c = new Book();
+        c.applyRecord(b.toRecord());
+        c.uri = "";
+        c.addedAt = b.addedAt;
+        return c;
+    }
+
     public synchronized List<Book> load() {
         List<Book> list = new ArrayList<>();
         JSONArray arr = loadArray("list", "書庫");
         if (arr != null) {
             for (int i = 0; i < arr.length(); i++) {
                 try {
-                    list.add(Book.fromJson(arr.getJSONObject(i)));
+                    Book b = Book.fromJson(arr.getJSONObject(i));
+                    // A streaming temp uri persisted by an older
+                    // build / crash path is not a local file:
+                    // the cache copy is gone or going, the book
+                    // is a cloud book again.
+                    if (SyncCore.isStreamingCacheUri(b.uri))
+                        b.uri = "";
+                    list.add(b);
                 } catch (Exception ignored) {
                     // One bad record must not lose the library.
                 }
@@ -261,7 +286,11 @@ public class BookStore {
             long addedAt = 0;
             for (Book b : list) {
                 if (!SyncCore.sameBook(r, b.toRecord())) continue;
-                if (uri.isEmpty() && !b.uri.isEmpty()) uri = b.uri;
+                // Streaming temp copies never win the uri slot:
+                // they are deleted on book close.
+                if (uri.isEmpty() && !b.uri.isEmpty()
+                        && !SyncCore.isStreamingCacheUri(b.uri))
+                    uri = b.uri;
                 // Earliest known join time across the copies.
                 if (b.addedAt > 0 && (addedAt == 0
                         || b.addedAt < addedAt))
@@ -279,7 +308,7 @@ public class BookStore {
         reattachClearedSnapshot(list);
         try {
             JSONArray arr = new JSONArray();
-            for (Book b : list) arr.put(b.toJson());
+            for (Book b : list) arr.put(copyForSave(b).toJson());
             prefs.edit().putString("list", arr.toString()).apply();
         } catch (Exception ignored) {}
     }
@@ -311,7 +340,8 @@ public class BookStore {
     private void persistClearedSnapshot() {
         try {
             JSONArray arr = new JSONArray();
-            for (Book b : clearedSnapshotCache) arr.put(b.toJson());
+            for (Book b : clearedSnapshotCache)
+                arr.put(copyForSave(b).toJson());
             prefs.edit().putString("clearedSnapshot",
                     arr.toString()).commit();
         } catch (Exception ignored) {}
@@ -375,7 +405,13 @@ public class BookStore {
             }
             if (snap == null || consumed.contains(snap)) continue;
             consumed.add(snap);
-            String keepUri = !b.uri.isEmpty() ? b.uri : snap.uri;
+            // A snapshot streaming-cache uri is not a local
+            // file to restore; the reading copy's own cache
+            // uri (b.uri) is kept in memory and stripped by
+            // save() before it reaches disk.
+            String keepUri = !b.uri.isEmpty() ? b.uri
+                    : SyncCore.isStreamingCacheUri(snap.uri)
+                    ? "" : snap.uri;
             long addedAt = b.addedAt;
             if (snap.addedAt > 0 && (addedAt == 0
                     || snap.addedAt < addedAt))
@@ -638,6 +674,44 @@ public class BookStore {
                 arr.put(annotationToJson(e));
             prefs.edit().putString("annotations", arr.toString()).apply();
         } catch (Exception ignored) {}
+    }
+
+    // ---------- shelf stubs (v2.0) ----------
+    // Classification-only comic records written in the progress
+    // JSON's separate "shelfStubs" array while 漫畫完全不同步
+    // is on (SyncCore.shelfStubOf): hash + shelf classification,
+    // no title/progress. Old versions read only
+    // books/deleted/annotations/stats, so they ignore the array
+    // entirely and a stub can never show up as a book there;
+    // files written by old versions simply have no such array.
+
+    public static JSONObject shelfStubToJson(SyncCore.Record stub)
+            throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("hash", stub.hash);
+        o.put("format", stub.format);
+        o.put("shelf", stub.shelf);
+        o.put("shelfUpdatedAt", stub.shelfUpdatedAt);
+        o.put("comicFolder", stub.comicFolder);
+        o.put("sourceFolder", stub.sourceFolder);
+        return o;
+    }
+
+    /** Parse one shelf stub; null when it carries no valid
+     *  content hash (a stub keys on the hash alone). */
+    public static SyncCore.Record shelfStubFromJson(JSONObject o) {
+        String hash = o.optString("hash");
+        if (!SyncCore.isHashId(hash)) return null;
+        SyncCore.Record stub = new SyncCore.Record();
+        stub.stub = true;
+        stub.id = hash;
+        stub.hash = hash;
+        stub.format = o.optString("format");
+        stub.shelf = o.optString("shelf");
+        stub.shelfUpdatedAt = o.optLong("shelfUpdatedAt");
+        stub.comicFolder = o.optBoolean("comicFolder");
+        stub.sourceFolder = o.optString("sourceFolder");
+        return stub;
     }
 
     // ---------- reading statistics ----------

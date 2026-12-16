@@ -1,5 +1,6 @@
 import com.kang.watermelonreader.SyncCore;
 import com.kang.watermelonreader.Annotations;
+import com.kang.watermelonreader.ReadingStats;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -9,8 +10,8 @@ import java.util.*;
  * devices (A and B) sharing one fake cloud directory: transfers are
  * executed by really copying files according to SyncCore.Plan, the same
  * decisions SyncManager executes over SAF.
- * Run: javac -d /tmp/t src/com/kang/watermelonreader/BookFormats.java src/com/kang/watermelonreader/ProgressCore.java src/com/kang/watermelonreader/SyncCore.java tests/SyncCoreTest.java
- *      java -cp /tmp/t SyncCoreTest
+ * Run: javac -encoding UTF-8 -cp <android.jar> -d /tmp/t src/com/kang/watermelonreader/BookFormats.java src/com/kang/watermelonreader/ProgressCore.java src/com/kang/watermelonreader/Annotations.java src/com/kang/watermelonreader/ComicSeries.java src/com/kang/watermelonreader/BookStore.java src/com/kang/watermelonreader/ReadingStats.java src/com/kang/watermelonreader/SyncCore.java tests/SyncCoreTest.java
+ *      java -cp /tmp/t:<android.jar> SyncCoreTest
  */
 public class SyncCoreTest {
     static void check(boolean cond, String msg) {
@@ -90,6 +91,46 @@ public class SyncCoreTest {
             cloud.records.add(c);
         }
         return plan;
+    }
+
+    /** One 串流模式 sync round, mirroring SyncManager with the
+     *  switch on: uploads execute, downloads must be empty
+     *  (cloud books defer), merged progress writes back. */
+    static SyncCore.Plan syncStreaming(Device dev, Cloud cloud)
+            throws Exception {
+        for (SyncCore.Record r : dev.records)
+            r.hasLocalFile = !r.hash.isEmpty()
+                    && Files.exists(dev.fileFor(r));
+        SyncCore.Plan plan = SyncCore.plan(dev.records,
+                cloud.records, cloud.listFiles(),
+                new ArrayList<>(), false, true);
+        check(plan.downloads.isEmpty(),
+                "streaming sync plans no downloads");
+        for (SyncCore.Record up : plan.uploads)
+            Files.copy(dev.fileFor(up),
+                    cloud.booksDir.resolve(up.cloudFile),
+                    StandardCopyOption.REPLACE_EXISTING);
+        dev.records = plan.merged;
+        cloud.records = new ArrayList<>();
+        for (SyncCore.Record r : plan.merged) {
+            SyncCore.Record c = r.copy();
+            c.hasLocalFile = false;
+            cloud.records.add(c);
+        }
+        return plan;
+    }
+
+    static SyncCore.Record streamRecord(String title, String format,
+            String seed, long updatedAt) throws Exception {
+        SyncCore.Record r = new SyncCore.Record();
+        r.title = title; r.format = format;
+        r.size = 1000 + seed.length();
+        r.hash = SyncCore.sha256Hex(seed.getBytes("UTF-8"));
+        r.id = r.hash;
+        r.legacyId = SyncCore.legacyId(title, r.size);
+        r.updatedAt = updatedAt;
+        r.cloudFile = SyncCore.cloudFileName(title, r.hash, format);
+        return r;
     }
 
     public static void main(String[] args) throws Exception {
@@ -1380,6 +1421,634 @@ public class SyncCoreTest {
                 Arrays.asList(unreadableComic), Arrays.asList(unreadableComic),
                 cloudNames2, cloudSizes2).deleteIndices.isEmpty(),
                 "cloud comic cleanup: unreadable local comic kept");
+
+
+        // ---- v2.0: EPUB/MOBI/PDF comic orphan under
+        // 漫畫完全不同步 (Kang: device C downloaded 38 comics).
+        // Comic progress records never reach the cloud while the
+        // switch is on, so the leftover cloud file is an orphan
+        // classified by extension alone. Fix 1: reading stats
+        // (which sync even for comics) restore the shelf by hash
+        // prefix. Fix 2: a classification-only shelf stub from a
+        // device holding the comic.
+        String epubComicHash =
+                SyncCore.sha256Hex("epub-comic".getBytes("UTF-8"));
+        String epubComicName = SyncCore.cloudFileName(
+                "龍狼傳 卷_01", epubComicHash, "epub");
+        ReadingStats.Entry comicStat = new ReadingStats.Entry();
+        comicStat.device = "devA"; comicStat.date = "2026-12-15";
+        comicStat.hash = epubComicHash;
+        comicStat.title = "龍狼傳 卷_01"; comicStat.format = "epub";
+        comicStat.shelf = ""; comicStat.comicFolder = true;
+        comicStat.sourceFolder = "龍狼傳"; comicStat.seconds = 600;
+        // No evidence at all: old behaviour, orphan looks like a
+        // book and downloads (true book orphans must keep working).
+        SyncCore.Record bareOrphan = SyncCore.orphanRecords(
+                Arrays.asList(epubComicName), Arrays.asList()).get(0);
+        check(!SyncCore.isComicShelf(bareOrphan)
+                && SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(bareOrphan),
+                        Arrays.asList(epubComicName),
+                        Arrays.asList(), true).downloads.size() == 1,
+                "orphan epub with no stats/stub still downloads "
+                + "(old-format behaviour preserved)");
+        // Stats evidence: comic-folder classification restored.
+        SyncCore.Record statOrphan = SyncCore.orphanRecords(
+                Arrays.asList(epubComicName), Arrays.asList(),
+                Arrays.asList(comicStat)).get(0);
+        check(SyncCore.isComicShelf(statOrphan)
+                && statOrphan.comicFolder
+                && "龍狼傳".equals(statOrphan.sourceFolder),
+                "orphan epub comic classified from reading stats");
+        SyncCore.Plan statOrphanPlan = SyncCore.plan(
+                Arrays.asList(), Arrays.asList(statOrphan),
+                Arrays.asList(epubComicName), Arrays.asList(), true);
+        check(statOrphanPlan.merged.isEmpty()
+                && statOrphanPlan.downloads.isEmpty()
+                && statOrphanPlan.excludedComics == 1,
+                "comicNoSync on: stats-classified orphan comic "
+                + "not downloaded");
+        check(SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(statOrphan.copy()),
+                        Arrays.asList(epubComicName),
+                        Arrays.asList(), false).downloads.size() == 1,
+                "comicNoSync off: stats-classified orphan comic "
+                + "downloads normally");
+        // Orphan book with book-shelf stats still downloads.
+        String epubBookHash =
+                SyncCore.sha256Hex("epub-book".getBytes("UTF-8"));
+        String epubBookName = SyncCore.cloudFileName(
+                "一般小說", epubBookHash, "epub");
+        ReadingStats.Entry bookStat = comicStat.copy();
+        bookStat.hash = epubBookHash; bookStat.title = "一般小說";
+        bookStat.shelf = "book"; bookStat.comicFolder = false;
+        bookStat.sourceFolder = "";
+        SyncCore.Record bookOrphan = SyncCore.orphanRecords(
+                Arrays.asList(epubBookName), Arrays.asList(),
+                Arrays.asList(bookStat)).get(0);
+        check(!SyncCore.isComicShelf(bookOrphan)
+                && SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(bookOrphan),
+                        Arrays.asList(epubBookName),
+                        Arrays.asList(), true).downloads.size() == 1,
+                "comicNoSync on: orphan book still downloads");
+        // Manual shelf in stats wins both ways: MOBI moved to
+        // comic shelf excluded; CBZ moved to book shelf downloads.
+        String mobiComicHash =
+                SyncCore.sha256Hex("mobi-comic".getBytes("UTF-8"));
+        String mobiComicName = SyncCore.cloudFileName(
+                "伊藤潤二 第01卷", mobiComicHash, "mobi");
+        ReadingStats.Entry mobiStat = comicStat.copy();
+        mobiStat.hash = mobiComicHash; mobiStat.format = "mobi";
+        mobiStat.shelf = "comic"; mobiStat.comicFolder = false;
+        SyncCore.Record mobiOrphan = SyncCore.orphanRecords(
+                Arrays.asList(mobiComicName), Arrays.asList(),
+                Arrays.asList(mobiStat)).get(0);
+        check(SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(mobiOrphan),
+                        Arrays.asList(mobiComicName),
+                        Arrays.asList(), true).downloads.isEmpty(),
+                "comicNoSync on: manual-comic orphan mobi "
+                + "not downloaded");
+        ReadingStats.Entry cbzBookStat = comicStat.copy();
+        cbzBookStat.hash = comicRemote.hash;
+        cbzBookStat.format = "cbz"; cbzBookStat.shelf = "book";
+        cbzBookStat.comicFolder = true;
+        SyncCore.Record cbzBookOrphan = SyncCore.orphanRecords(
+                Arrays.asList(comicRemote.cloudFile), Arrays.asList(),
+                Arrays.asList(cbzBookStat)).get(0);
+        check(SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(cbzBookOrphan),
+                        Arrays.asList(comicRemote.cloudFile),
+                        Arrays.asList(), true).downloads.size() == 1,
+                "comicNoSync on: manual-book orphan cbz downloads");
+        // Conflicting stats: newest date wins; same-date tie
+        // resolves to comic (keep it off the no-sync device).
+        ReadingStats.Entry oldComicStat = comicStat.copy();
+        oldComicStat.date = "2026-12-01"; oldComicStat.shelf = "comic";
+        oldComicStat.comicFolder = false;
+        ReadingStats.Entry newBookStat = comicStat.copy();
+        newBookStat.date = "2026-12-10"; newBookStat.shelf = "book";
+        newBookStat.comicFolder = false;
+        SyncCore.Record movedOrphan = SyncCore.orphanRecords(
+                Arrays.asList(epubComicName), Arrays.asList(),
+                Arrays.asList(oldComicStat, newBookStat)).get(0);
+        check(!SyncCore.isComicShelf(movedOrphan),
+                "stats conflict: newest manual shelf wins");
+        ReadingStats.Entry tieBookStat = newBookStat.copy();
+        tieBookStat.date = "2026-12-01";
+        SyncCore.Record tieOrphan = SyncCore.orphanRecords(
+                Arrays.asList(epubComicName), Arrays.asList(),
+                Arrays.asList(oldComicStat, tieBookStat)).get(0);
+        check(SyncCore.isComicShelf(tieOrphan),
+                "stats conflict: same-date tie resolves to comic");
+
+        // ---- v2.0 shelf stubs: hash + classification only.
+        SyncCore.Record heldComic = new SyncCore.Record();
+        heldComic.title = "龍狼傳 卷_01"; heldComic.format = "epub";
+        heldComic.size = 123456; heldComic.hash = epubComicHash;
+        heldComic.id = epubComicHash;
+        heldComic.legacyId = SyncCore.legacyId(
+                heldComic.title, heldComic.size);
+        heldComic.offset = 777; heldComic.textLen = 9999;
+        heldComic.updatedAt = 123000; heldComic.hasLocalFile = true;
+        heldComic.cloudFile = epubComicName;
+        heldComic.comicFolder = true;
+        heldComic.sourceFolder = "龍狼傳";
+        SyncCore.Record stub = SyncCore.shelfStubOf(heldComic);
+        check(stub != null && stub.stub
+                && epubComicHash.equals(stub.hash)
+                && stub.title.isEmpty() && stub.size == 0
+                && stub.offset == 0 && stub.updatedAt == 0
+                && stub.cloudFile.isEmpty()
+                && stub.legacyId.isEmpty()
+                && stub.comicFolder
+                && "龍狼傳".equals(stub.sourceFolder)
+                && SyncCore.isComicShelf(stub),
+                "shelf stub carries hash+classification, "
+                + "no title/size/progress");
+        check(SyncCore.shelfStubOf(bookLocal) == null,
+                "book-shelf record gets no shelf stub");
+        SyncCore.Record unhashedComic = heldComic.copy();
+        unhashedComic.hash = ""; unhashedComic.id = "legacyonly";
+        check(SyncCore.shelfStubOf(unhashedComic) == null,
+                "unhashed comic gets no stub until hashed");
+        check(SyncCore.shelfStubsOf(Arrays.asList(
+                        heldComic, heldComic.copy(), bookLocal))
+                        .size() == 1,
+                "shelfStubsOf dedupes by hash, skips books");
+        // Stub alone: never shown/downloaded, switch on or off.
+        for (boolean exclude : new boolean[]{true, false}) {
+            SyncCore.Plan stubOnly = SyncCore.plan(
+                    Arrays.asList(), Arrays.asList(stub.copy()),
+                    Arrays.asList(), Arrays.asList(), exclude);
+            check(stubOnly.merged.isEmpty()
+                    && stubOnly.downloads.isEmpty()
+                    && stubOnly.uploads.isEmpty()
+                    && stubOnly.noCloudFile.isEmpty()
+                    && stubOnly.excludedComics == 0,
+                    "stub-only group not shown/downloaded "
+                    + "(excludeComics=" + exclude + ")");
+        }
+        // A stub does not account for the cloud file: the orphan
+        // is still synthesised and grouped with the stub.
+        List<SyncCore.Record> stubOrphans = SyncCore.orphanRecords(
+                Arrays.asList(epubComicName),
+                Arrays.asList(stub.copy()), Arrays.asList());
+        check(stubOrphans.size() == 1,
+                "stub does not account for cloud file, "
+                + "orphan still synthesised");
+        SyncCore.Plan stubOrphanOn = SyncCore.plan(
+                Arrays.asList(),
+                Arrays.asList(stubOrphans.get(0), stub.copy()),
+                Arrays.asList(epubComicName), Arrays.asList(), true);
+        check(stubOrphanOn.merged.isEmpty()
+                && stubOrphanOn.downloads.isEmpty()
+                && stubOrphanOn.excludedComics == 1
+                && stubOrphanOn.excludedFromCloud == 1,
+                "comicNoSync on: stub-classified orphan comic "
+                + "not downloaded");
+        SyncCore.Plan stubOrphanOff = SyncCore.plan(
+                Arrays.asList(),
+                Arrays.asList(stubOrphans.get(0).copy(), stub.copy()),
+                Arrays.asList(epubComicName), Arrays.asList(), false);
+        check(stubOrphanOff.downloads.size() == 1
+                && stubOrphanOff.merged.size() == 1
+                && !stubOrphanOff.merged.get(0).stub
+                && SyncCore.isComicShelf(stubOrphanOff.merged.get(0))
+                && "龍狼傳".equals(
+                        stubOrphanOff.merged.get(0).sourceFolder),
+                "comicNoSync off: stub+orphan downloads as comic "
+                + "with classification");
+        // Local copy classified only by another device's stub:
+        // excluded from sync, but handed back for recombination
+        // into the local library (must not vanish from shelf).
+        SyncCore.Record localEpub = heldComic.copy();
+        localEpub.comicFolder = false; localEpub.sourceFolder = "";
+        SyncCore.Plan stubLocal = SyncCore.plan(
+                Arrays.asList(localEpub), Arrays.asList(stub.copy()),
+                Arrays.asList(epubComicName), Arrays.asList(), true);
+        check(stubLocal.merged.isEmpty()
+                && stubLocal.downloads.isEmpty()
+                && stubLocal.uploads.isEmpty()
+                && stubLocal.excludedRecords.size() == 1
+                && stubLocal.excludedRecords.get(0).hasLocalFile
+                && SyncCore.isComicShelf(
+                        stubLocal.excludedRecords.get(0)),
+                "stub-classified local copy excluded but returned "
+                + "for local recombination");
+        // Manual-move conflicts resolve by shelfUpdatedAt.
+        SyncCore.Record manualComic = heldComic.copy();
+        manualComic.comicFolder = false;
+        manualComic.shelf = "comic"; manualComic.shelfUpdatedAt = 100;
+        SyncCore.Record comicStub100 =
+                SyncCore.shelfStubOf(manualComic);
+        SyncCore.Record remoteBookNewer = heldComic.copy();
+        remoteBookNewer.hasLocalFile = false;
+        remoteBookNewer.comicFolder = false;
+        remoteBookNewer.shelf = "book";
+        remoteBookNewer.shelfUpdatedAt = 200;
+        check(SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(remoteBookNewer.copy(),
+                                comicStub100.copy()),
+                        Arrays.asList(epubComicName),
+                        Arrays.asList(), true).downloads.size() == 1,
+                "newer manual book move beats older comic stub");
+        SyncCore.Record remoteBookOlder = remoteBookNewer.copy();
+        remoteBookOlder.shelfUpdatedAt = 50;
+        check(SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(remoteBookOlder,
+                                comicStub100.copy()),
+                        Arrays.asList(epubComicName),
+                        Arrays.asList(), true).downloads.isEmpty(),
+                "newer comic stub beats older manual book move");
+        // Stub-proven comic tombstone does not delete the cloud
+        // file or propagate while the switch is on.
+        SyncCore.Tombstone epubTomb = new SyncCore.Tombstone();
+        epubTomb.hash = epubComicHash; epubTomb.format = "epub";
+        epubTomb.title = "龍狼傳 卷_01"; epubTomb.deletedAt = 200000;
+        check(SyncCore.isComicShelf(epubTomb,
+                        Arrays.asList(stub.copy()))
+                && !SyncCore.isComicShelf(epubTomb),
+                "stub classifies otherwise-unclassified "
+                + "epub tombstone as comic");
+        SyncCore.Plan stubTombPlan = SyncCore.plan(
+                Arrays.asList(),
+                Arrays.asList(stubOrphans.get(0).copy(), stub.copy()),
+                Arrays.asList(epubComicName),
+                Arrays.asList(epubTomb), true);
+        check(stubTombPlan.downloads.isEmpty()
+                && stubTombPlan.cloudFilesToDelete.isEmpty()
+                && stubTombPlan.deletedTitles.isEmpty(),
+                "comicNoSync on: stub-proven comic tombstone "
+                + "keeps cloud file");
+        // Fingerprint tracks stubs (close-sync writes when a
+        // comic appears / is reclassified, skips when unchanged).
+        String fpNoStub = SyncCore.progressStateFingerprint(
+                Arrays.asList(), Arrays.asList(), Arrays.asList(),
+                Arrays.asList(), Arrays.asList());
+        String fpStub = SyncCore.progressStateFingerprint(
+                Arrays.asList(), Arrays.asList(), Arrays.asList(),
+                Arrays.asList(), Arrays.asList(stub.copy()));
+        String fpStubAgain = SyncCore.progressStateFingerprint(
+                Arrays.asList(), Arrays.asList(), Arrays.asList(),
+                Arrays.asList(), Arrays.asList(stub.copy()));
+        check(!fpNoStub.equals(fpStub) && fpStub.equals(fpStubAgain),
+                "progress fingerprint includes shelf stubs");
+        // Old-format cloud record (legacy id, no hash/stub/stats)
+        // still merges and downloads as before.
+        SyncCore.Record legacyRemoteV2 = new SyncCore.Record();
+        legacyRemoteV2.title = "舊版的書"; legacyRemoteV2.format = "epub";
+        legacyRemoteV2.size = 4321;
+        legacyRemoteV2.id = SyncCore.legacyId("舊版的書", 4321);
+        legacyRemoteV2.offset = 10; legacyRemoteV2.textLen = 100;
+        legacyRemoteV2.updatedAt = 5000;
+        String legacyName = SyncCore.cloudFileName(
+                "舊版的書",
+                SyncCore.sha256Hex("legacy-book".getBytes("UTF-8")),
+                "epub");
+        legacyRemoteV2.cloudFile = legacyName;
+        check(SyncCore.plan(Arrays.asList(),
+                        Arrays.asList(legacyRemoteV2),
+                        Arrays.asList(legacyName),
+                        Arrays.asList(), true).downloads.size() == 1,
+                "old-format record without stub/stats "
+                + "still downloads");
+
+        // ---------- 串流模式 (streaming reading, vc65) ----------
+        // Cloud shelf shows without downloading: downloads empty,
+        // deferred holds the cloud books, merged (shelf +
+        // write-back set) contains them with progress intact.
+        SyncCore.Record sEpub = streamRecord(
+                "串流小說", "epub", "stream-epub", 5000);
+        sEpub.offset = 400; sEpub.textLen = 1000;
+        SyncCore.Record sPdf = streamRecord(
+                "串流論文", "pdf", "stream-pdf", 6000);
+        sPdf.pdfPage = 30; sPdf.pdfTotal = 100;
+        List<String> sCloudFiles = Arrays.asList(
+                sEpub.cloudFile, sPdf.cloudFile);
+        SyncCore.Plan sPlan = SyncCore.plan(new ArrayList<>(),
+                Arrays.asList(sEpub.copy(), sPdf.copy()),
+                sCloudFiles, new ArrayList<>(), false, true);
+        check(sPlan.downloads.isEmpty()
+                && sPlan.streamingDeferred.size() == 2
+                && sPlan.merged.size() == 2
+                && sPlan.noCloudFile.isEmpty(),
+                "streaming: downloads empty, cloud books deferred"
+                + " but on the shelf");
+        check(sPlan.merged.stream().anyMatch(r ->
+                        r.title.equals("串流小說")
+                        && r.offset == 400 && !r.hasLocalFile),
+                "streaming: deferred book keeps cloud progress");
+        SyncCore.Plan sOff = SyncCore.plan(new ArrayList<>(),
+                Arrays.asList(sEpub.copy(), sPdf.copy()),
+                sCloudFiles, new ArrayList<>(), false, false);
+        check(sOff.downloads.size() == 2
+                && sOff.streamingDeferred.isEmpty(),
+                "streaming off: same cloud books download as before");
+        // Progress write-back set is identical either way:
+        // streaming changes transfers, never progress sync.
+        List<SyncCore.Record> sMergedCopies = new ArrayList<>();
+        for (SyncCore.Record r : sPlan.merged)
+            sMergedCopies.add(r.copy());
+        List<SyncCore.Record> sOffCopies = new ArrayList<>();
+        for (SyncCore.Record r : sOff.merged)
+            sOffCopies.add(r.copy());
+        check(SyncCore.progressStateFingerprint(sMergedCopies,
+                        new ArrayList<>(), new ArrayList<>(),
+                        new ArrayList<>(), new ArrayList<>())
+                .equals(SyncCore.progressStateFingerprint(
+                        sOffCopies, new ArrayList<>(),
+                        new ArrayList<>(), new ArrayList<>(),
+                        new ArrayList<>())),
+                "streaming: progress write-back fingerprint"
+                + " unchanged");
+        // Uploads keep the old behaviour (only downloads stop):
+        // a local-only book still uploads from a streaming device.
+        SyncCore.Record sLocal = streamRecord(
+                "本機新書", "txt", "stream-local", 7000);
+        sLocal.hasLocalFile = true;
+        sLocal.cloudFile = "";
+        SyncCore.Plan sUp = SyncCore.plan(
+                Arrays.asList(sLocal),
+                Arrays.asList(sEpub.copy()),
+                Arrays.asList(sEpub.cloudFile),
+                new ArrayList<>(), false, true);
+        check(sUp.uploads.size() == 1
+                && sUp.uploads.get(0).title.equals("本機新書")
+                && sUp.downloads.isEmpty()
+                && sUp.streamingDeferred.size() == 1
+                && sUp.merged.size() == 2,
+                "streaming: local new book still uploads,"
+                + " cloud book defers");
+        // Already-downloaded book: neither download nor defer.
+        SyncCore.Record sHeld = sEpub.copy();
+        sHeld.hasLocalFile = true;
+        SyncCore.Plan sHeldPlan = SyncCore.plan(
+                Arrays.asList(sHeld),
+                Arrays.asList(sEpub.copy()),
+                sCloudFiles, new ArrayList<>(), false, true);
+        check(sHeldPlan.downloads.isEmpty()
+                && sHeldPlan.streamingDeferred.stream()
+                        .noneMatch(r -> r.title.equals("串流小說")),
+                "streaming: already-local book opens locally,"
+                + " not deferred");
+        // Orphan cloud file (no progress record) shows + defers.
+        List<SyncCore.Record> sOrphans = SyncCore.orphanRecords(
+                Arrays.asList(sPdf.cloudFile), new ArrayList<>());
+        SyncCore.Plan sOrphanPlan = SyncCore.plan(
+                new ArrayList<>(), sOrphans,
+                Arrays.asList(sPdf.cloudFile),
+                new ArrayList<>(), false, true);
+        check(sOrphanPlan.downloads.isEmpty()
+                && sOrphanPlan.streamingDeferred.size() == 1
+                && sOrphanPlan.merged.size() == 1,
+                "streaming: orphan cloud file on shelf, deferred");
+        // Record without a cloud file stays noCloudFile (the
+        // 未下載原因 path), never silently deferred.
+        SyncCore.Plan sNoFile = SyncCore.plan(new ArrayList<>(),
+                Arrays.asList(sEpub.copy()), new ArrayList<>(),
+                new ArrayList<>(), false, true);
+        check(sNoFile.noCloudFile.size() == 1
+                && sNoFile.streamingDeferred.isEmpty()
+                && sNoFile.merged.size() == 1,
+                "streaming: cloud record without file still"
+                + " reported as noCloudFile");
+        // Tombstone still wins under streaming.
+        SyncCore.Tombstone sTomb = SyncCore.Tombstone.fromRecord(
+                sEpub, 9000);
+        SyncCore.Plan sDel = SyncCore.plan(new ArrayList<>(),
+                Arrays.asList(sEpub.copy()),
+                Arrays.asList(sEpub.cloudFile),
+                Arrays.asList(sTomb), false, true);
+        check(sDel.merged.isEmpty()
+                && sDel.streamingDeferred.isEmpty()
+                && sDel.cloudFilesToDelete
+                        .contains(sEpub.cloudFile),
+                "streaming: tombstoned book neither shows nor"
+                + " defers, cloud file deleted");
+        // 漫畫完全不同步 + streaming coexist: comic excluded
+        // first, book defers; with comic sync allowed the CBZ
+        // defers like any cloud book.
+        SyncCore.Record sComic = streamRecord(
+                "串流漫畫", "cbz", "stream-comic", 5000);
+        SyncCore.Plan sBoth = SyncCore.plan(new ArrayList<>(),
+                Arrays.asList(sComic.copy(), sEpub.copy()),
+                Arrays.asList(sComic.cloudFile, sEpub.cloudFile),
+                new ArrayList<>(), true, true);
+        check(sBoth.excludedComics == 1
+                && sBoth.downloads.isEmpty()
+                && sBoth.streamingDeferred.size() == 1
+                && sBoth.streamingDeferred.get(0).title
+                        .equals("串流小說")
+                && sBoth.merged.size() == 1,
+                "comicNoSync+streaming: comic excluded, book"
+                + " deferred, no conflict");
+        SyncCore.Plan sComicStream = SyncCore.plan(
+                new ArrayList<>(),
+                Arrays.asList(sComic.copy()),
+                Arrays.asList(sComic.cloudFile),
+                new ArrayList<>(), false, true);
+        check(sComicStream.streamingDeferred.size() == 1
+                && sComicStream.downloads.isEmpty(),
+                "streaming without comicNoSync: CBZ defers");
+        // Stub-proven EPUB comic orphan (v2.0 regression) must
+        // not sneak in through streaming either.
+        SyncCore.Record sStubComic = streamRecord(
+                "龍狼傳 卷_09", "epub", "stream-stub-comic", 5000);
+        sStubComic.shelf = "comic";
+        sStubComic.shelfUpdatedAt = 4000;
+        SyncCore.Record sStub = SyncCore.shelfStubOf(sStubComic);
+        List<SyncCore.Record> sStubOrphans =
+                SyncCore.orphanRecords(
+                        Arrays.asList(sStubComic.cloudFile),
+                        Arrays.asList(sStub));
+        List<SyncCore.Record> sStubRemote =
+                new ArrayList<>(sStubOrphans);
+        sStubRemote.add(sStub.copy());
+        SyncCore.Plan sStubPlan = SyncCore.plan(
+                new ArrayList<>(), sStubRemote,
+                Arrays.asList(sStubComic.cloudFile),
+                new ArrayList<>(), true, true);
+        check(sStubPlan.downloads.isEmpty()
+                && sStubPlan.streamingDeferred.isEmpty()
+                && sStubPlan.merged.isEmpty()
+                && sStubPlan.excludedComics == 1,
+                "comicNoSync+streaming: stub-proven comic orphan"
+                + " excluded, not deferred");
+        // Progress merge unaffected: newer cloud progress wins
+        // on a deferred book; newer local progress (read via
+        // streaming) is what writes back.
+        SyncCore.Record sLocalOld = sEpub.copy();
+        sLocalOld.offset = 100; sLocalOld.updatedAt = 1000;
+        SyncCore.Record sRemoteNew = sEpub.copy();
+        sRemoteNew.offset = 500; sRemoteNew.updatedAt = 2000;
+        SyncCore.Plan sProg = SyncCore.plan(
+                Arrays.asList(sLocalOld),
+                Arrays.asList(sRemoteNew),
+                Arrays.asList(sEpub.cloudFile),
+                new ArrayList<>(), false, true);
+        check(sProg.merged.size() == 1
+                && sProg.merged.get(0).offset == 500
+                && sProg.progressUpdated == 1
+                && sProg.streamingDeferred.size() == 1,
+                "streaming: newer cloud progress applies to"
+                + " deferred book");
+        SyncCore.Record sLocalNew = sEpub.copy();
+        sLocalNew.offset = 800; sLocalNew.updatedAt = 3000;
+        SyncCore.Plan sProg2 = SyncCore.plan(
+                Arrays.asList(sLocalNew),
+                Arrays.asList(sRemoteNew.copy()),
+                Arrays.asList(sEpub.cloudFile),
+                new ArrayList<>(), false, true);
+        check(sProg2.merged.get(0).offset == 800
+                && sProg2.progressUpdated == 0,
+                "streaming: progress read locally wins write-back");
+        // A/B end-to-end: A uploads, B streams (no file lands),
+        // B reads and advances, A picks the progress up.
+        Cloud sCloud = new Cloud(tmp.resolve("stream-cloud"));
+        Device sA = new Device(Files.createDirectories(
+                tmp.resolve("stream-a")));
+        Device sB = new Device(Files.createDirectories(
+                tmp.resolve("stream-b")));
+        byte[] sBytes = "串流測試內容".repeat(100).getBytes("UTF-8");
+        SyncCore.Record sBookA = sA.addBook(
+                "串流端到端", "epub", sBytes, 1000);
+        sBookA.offset = 100; sBookA.textLen = 1000;
+        sync(sA, sCloud);
+        SyncCore.Plan sBPlan = syncStreaming(sB, sCloud);
+        check(sBPlan.streamingDeferred.size() == 1
+                && sB.records.size() == 1
+                && sB.records.get(0).offset == 100
+                && !Files.exists(sB.fileFor(sB.records.get(0))),
+                "streaming A/B: B shelf has the book + progress,"
+                + " no file downloaded");
+        sB.records.get(0).offset = 900;
+        sB.records.get(0).updatedAt = 5000;
+        syncStreaming(sB, sCloud);
+        check(!Files.exists(sB.fileFor(sB.records.get(0))),
+                "streaming A/B: reading progress syncs without"
+                + " the file ever landing on B");
+        sync(sA, sCloud);
+        check(sA.records.get(0).offset == 900,
+                "streaming A/B: A receives B's streamed progress");
+        // Format support + plain-language reasons.
+        for (String f : new String[]{"txt", "epub", "mobi",
+                "azw", "azw3", "pdf", "cbz", "zip", "fb2",
+                "docx", "html", "htm", "md", "markdown", "rtf"})
+            check(SyncCore.isStreamingSupported(f)
+                    && SyncCore.streamingUnsupportedReason(f)
+                            == null,
+                    "streaming supported: " + f);
+        for (String f : new String[]{"cbr", "rar", "cb7", "7z",
+                "doc", "", "xyz"})
+            check(!SyncCore.isStreamingSupported(f)
+                    && SyncCore.streamingUnsupportedReason(f)
+                            != null,
+                    "streaming unsupported with reason: '" + f + "'");
+        check(!SyncCore.isStreamingSupported(null)
+                && SyncCore.streamingUnsupportedReason("cbr")
+                        .contains("單本下載")
+                && SyncCore.streamingUnsupportedReason("cb7")
+                        .contains("CB7"),
+                "streaming unsupported reason names the format"
+                + " and the single-download way out");
+        // Tap decision precedence.
+        check(SyncCore.streamingOpenAction(true, true, "cbr",
+                        true, true) == SyncCore.OPEN_LOCAL,
+                "open action: local file always opens locally");
+        check(SyncCore.streamingOpenAction(false, true, "cbz",
+                        true, true)
+                        == SyncCore.OPEN_SINGLE_DOWNLOAD_PROMPT,
+                "open action: comicNoSync wins over streaming");
+        check(SyncCore.streamingOpenAction(false, true, "epub",
+                        true, false)
+                        == SyncCore.OPEN_FETCH_STREAM,
+                "open action: streaming book fetches to cache");
+        check(SyncCore.streamingOpenAction(false, true, "cbr",
+                        false, true)
+                        == SyncCore.OPEN_STREAM_UNSUPPORTED,
+                "open action: CBR explains + offers download");
+        check(SyncCore.streamingOpenAction(false, false, "epub",
+                        false, false)
+                        == SyncCore.OPEN_SYNC_DOWNLOAD,
+                "open action: streaming off keeps sync download");
+        // Shelf suffix.
+        check(SyncCore.cloudShelfSuffix(false, true)
+                        .equals("・雲端")
+                && SyncCore.cloudShelfSuffix(false, false)
+                        .equals("・未下載")
+                && SyncCore.cloudShelfSuffix(true, true).isEmpty(),
+                "shelf suffix: 雲端 in streaming, 未下載 otherwise");
+        // Cache naming + cleanup plan.
+        check(SyncCore.streamingCacheFileName(sEpub)
+                        .equals(sEpub.hash + ".epub"),
+                "streaming cache name is hash + extension");
+        SyncCore.Record sOrphanRec = new SyncCore.Record();
+        sOrphanRec.format = "cbz";
+        sOrphanRec.cloudFile = sComic.cloudFile;
+        check(SyncCore.streamingCacheFileName(sOrphanRec)
+                        .equals("cloud-"
+                                + sComic.hash.substring(0, 12)
+                                + ".cbz"),
+                "streaming cache name falls back to cloud prefix");
+        String keepName = SyncCore.streamingCacheFileName(sEpub);
+        List<String> cacheNames = Arrays.asList(keepName,
+                sPdf.hash + ".pdf",
+                "cloud-" + sComic.hash.substring(0, 12) + ".cbz",
+                "legacy-abc123.txt",
+                keepName + ".habao-downloading-xyz",
+                "foreign.txt", "notes");
+        List<String> cleanup = SyncCore.streamingCacheCleanup(
+                cacheNames, keepName);
+        check(cleanup.size() == 4
+                && !cleanup.contains(keepName)
+                && !cleanup.contains("foreign.txt")
+                && !cleanup.contains("notes"),
+                "streaming cleanup: previous books + temps go,"
+                + " current book and foreign files stay");
+        check(SyncCore.streamingCacheCleanup(cacheNames, null)
+                        .size() == 5
+                && SyncCore.streamingCacheCleanup(null, null)
+                        .isEmpty()
+                && SyncCore.streamingCacheCleanup(
+                        new ArrayList<>(), keepName).isEmpty(),
+                "streaming cleanup: clear-all and empty cases");
+        // Cache uri recognition (BookStore strip rule).
+        check(SyncCore.isStreamingCacheUri(
+                        "file:///data/user/0/com.kang/cache/"
+                        + "streaming/" + keepName)
+                && !SyncCore.isStreamingCacheUri(
+                        "file:///storage/Books/streaming/novel.epub")
+                && !SyncCore.isStreamingCacheUri(
+                        "content://com.google.android.apps.docs/"
+                        + "document/abc")
+                && !SyncCore.isStreamingCacheUri(null)
+                && !SyncCore.isStreamingCacheUri(""),
+                "streaming cache uri: only cache/streaming counts");
+        // BookStore save copy strips the cache uri without
+        // touching the in-memory reading copy or its progress.
+        com.kang.watermelonreader.BookStore.Book reading =
+                com.kang.watermelonreader.BookStore.Book
+                        .fromRecord(sEpub.copy(),
+                                "file:///data/cache/streaming/"
+                                        + keepName);
+        reading.offset = 777;
+        com.kang.watermelonreader.BookStore.Book forSave =
+                com.kang.watermelonreader.BookStore
+                        .copyForSave(reading);
+        check(forSave.uri.isEmpty() && forSave.offset == 777
+                && !reading.uri.isEmpty()
+                && reading.offset == 777,
+                "copyForSave strips cache uri, keeps progress"
+                + " and the reading copy");
+        com.kang.watermelonreader.BookStore.Book localBook =
+                com.kang.watermelonreader.BookStore.Book
+                        .fromRecord(sEpub.copy(),
+                                "file:///storage/Books/novel.epub");
+        check(com.kang.watermelonreader.BookStore
+                        .copyForSave(localBook) == localBook,
+                "copyForSave leaves real local books untouched");
 
         System.out.println("ALL TESTS PASSED");
     }
