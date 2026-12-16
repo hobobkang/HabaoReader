@@ -3578,7 +3578,12 @@ public class MainActivity extends Activity {
         streamingLp.setMargins(dp(2), dp(2), dp(2), dp(2));
         root.addView(streamingBtn, streamingLp);
         refreshStreamingButtons();
-        root.addView(label("開啟後，同步只同步進度、書籤、畫線與"
+        root.addView(label("重要：請先開啟串流模式，再按同步，"
+                + "不要先同步。自動同步若開啟，開啟軟體時也會"
+                + "自動同步，所以請先來這裡開啟串流。已經下載"
+                + "到這台裝置的書不會自動刪除；要清出空間請"
+                + "另外刪除，串流只會擋住之後的下載。"
+                + "開啟後，同步只同步進度、書籤、畫線與"
                 + "閱讀統計，不下載雲端書檔，省空間也省流量。"
                 + "書櫃照常顯示雲端所有的書（標示「雲端」，"
                 + "沒有封面時顯示書名占位，不會為了封面下載整本）；"
