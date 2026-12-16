@@ -110,4 +110,22 @@ public final class ProgressCore {
     public static boolean isRealJump(int currentPage, int targetPage) {
         return currentPage != targetPage;
     }
+
+    /**
+     * Cover as first page (v2.1, Kang): opening a book with no
+     * reading progress shows its cover first; turning forward
+     * enters the text. With progress, opening jumps straight to
+     * the saved position and never shows the cover. Paged-image
+     * books (PDF original, comics) already open on their first
+     * page image, which is the cover, so no extra cover page.
+     * Books without a cover simply never display one (the caller
+     * hides the cover view when extraction finds none).
+     */
+    public static boolean shouldShowCoverPage(String format,
+                                              boolean pdfReflow,
+                                              int offset, int pdfPage) {
+        if (BookFormats.isComic(format)) return false;
+        if ("pdf".equals(format) && !pdfReflow) return false;
+        return offset <= 0 && pdfPage <= 0;
+    }
 }

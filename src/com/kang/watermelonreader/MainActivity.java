@@ -250,6 +250,13 @@ public class MainActivity extends Activity {
     private boolean openCheckRunning = false;
     private PagedTextView textView;
     private ImageView pdfImage;
+    // Cover as first page (v2.1): overlay above the reading area,
+    // shown only when opening a book with no progress and a real
+    // cover exists. Turning forward hides it into the text;
+    // turning back from the first text page shows it again.
+    private ImageView coverPageView;
+    private boolean coverPageShowing = false;
+    private boolean coverPageAvailable = false;
     private TextView footer;
     private SeekBar progressBar;
     private FrameLayout readerRoot;
@@ -2807,13 +2814,22 @@ public class MainActivity extends Activity {
     /** Cached or freshly extracted cover thumbnail; null = keep the
      *  text cover. Background thread only. */
     private Bitmap coverBitmap(BookStore.Book b, String key) {
+        return coverBitmap(b, key, 240);
+    }
+
+    /** Cover at up to maxWidth. The shelf thumbnail cache is only
+     *  read/written at thumbnail size; the full-screen cover page
+     *  (v2.1) extracts fresh so it is not a blurry thumbnail and
+     *  does not bloat the shelf cache. */
+    private Bitmap coverBitmap(BookStore.Book b, String key,
+                               int maxWidth) {
         try {
             File cache = new File(coverCacheDir(), key + ".jpg");
             // ".none-v2": the old marker was also written when
             // extraction OOM-failed on image EPUBs, poisoning
             // real covers forever (Kang 龍狼傳 text cover).
             File none = new File(coverCacheDir(), key + ".none-v2");
-            if (cache.isFile()) {
+            if (maxWidth <= 240 && cache.isFile()) {
                 Bitmap bmp = decodeSampled(cache, 240);
                 if (bmp != null) return bmp;
             }
@@ -2821,7 +2837,7 @@ public class MainActivity extends Activity {
             byte[] bytes = null;
             Bitmap rendered = null;
             if ("pdf".equals(b.format)) {
-                rendered = renderPdfCover(b);
+                rendered = renderPdfCover(b, maxWidth <= 240 ? 360 : 1080);
             } else if (BookFormats.isComic(b.format)) {
                 bytes = comicCoverBytes(b);
             } else if (isMobiFormat(b.format)) {
@@ -2843,24 +2859,26 @@ public class MainActivity extends Activity {
                 }
             }
             Bitmap bmp = rendered != null ? rendered
-                    : bytes != null ? decodeSampled(bytes, 240) : null;
+                    : bytes != null ? decodeSampled(bytes, maxWidth) : null;
             if (bmp == null) {
                 // File was readable but has no usable cover: remember
                 // so the library does not re-extract every visit.
                 try { none.createNewFile(); } catch (Exception ignored) {}
                 return null;
             }
-            try (OutputStream os = new BufferedOutputStream(
-                    new FileOutputStream(cache))) {
-                bmp.compress(Bitmap.CompressFormat.JPEG, 85, os);
-            } catch (Exception ignored) {}
+            if (maxWidth <= 240) {
+                try (OutputStream os = new BufferedOutputStream(
+                        new FileOutputStream(cache))) {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 85, os);
+                } catch (Exception ignored) {}
+            }
             return bmp;
         } catch (Exception e) {
             return null; // unreadable file etc.: text cover, no crash
         }
     }
 
-    private Bitmap renderPdfCover(BookStore.Book b) {
+    private Bitmap renderPdfCover(BookStore.Book b, int width) {
         ParcelFileDescriptor fd = null;
         PdfRenderer renderer = null;
         try {
@@ -2870,7 +2888,7 @@ public class MainActivity extends Activity {
             if (renderer.getPageCount() == 0) return null;
             PdfRenderer.Page page = renderer.openPage(0);
             try {
-                int w = 360;
+                int w = width;
                 int h = Math.max(1, (int) (w * (float) page.getHeight()
                         / Math.max(1, page.getWidth())));
                 Bitmap bmp = Bitmap.createBitmap(w, h,
@@ -4788,7 +4806,58 @@ public class MainActivity extends Activity {
         } else {
             loadTextBook();
         }
+        maybeShowCoverPage(book);
         applyLight(false);
+    }
+
+    /**
+     * Cover as first page (v2.1): only for a book opened with no
+     * progress. The cover loads in the background; a book with no
+     * real cover keeps the original behaviour (straight to text).
+     * Showing the cover is not progress: nothing is saved or
+     * stamped until the user actually turns into the text.
+     */
+    private void maybeShowCoverPage(BookStore.Book book) {
+        if (book == null || book.uri == null || book.uri.isEmpty())
+            return;
+        if (!ProgressCore.shouldShowCoverPage(book.format,
+                book.pdfReflow, book.offset, book.pdfPage))
+            return;
+        final ImageView view = coverPageView;
+        if (view == null) return;
+        final String key = CoverExtractor.cacheKey(book.hash,
+                book.title, book.size, book.format);
+        coverExecutor.execute(() -> {
+            Bitmap bmp;
+            try {
+                bmp = coverBitmap(book, key, 1080);
+            } catch (OutOfMemoryError oom) {
+                bmp = null;
+            }
+            if (bmp == null) return; // no cover: original behaviour
+            final Bitmap result = bmp;
+            runOnUiThread(() -> {
+                // Still the same book, still at the start, and the
+                // reader UI was not rebuilt (image-comic switch).
+                if (currentBook != book || coverPageView != view)
+                    return;
+                if (imageBookComic || isPagedImage()) return;
+                if (!ProgressCore.shouldShowCoverPage(book.format,
+                        book.pdfReflow, book.offset, book.pdfPage))
+                    return;
+                view.setImageBitmap(result);
+                view.setVisibility(View.VISIBLE);
+                coverPageShowing = true;
+                coverPageAvailable = true;
+                updateFooter();
+            });
+        });
+    }
+
+    private void hideCoverPage() {
+        coverPageShowing = false;
+        if (coverPageView != null)
+            coverPageView.setVisibility(View.GONE);
     }
 
     private void buildReaderUi() {
@@ -4814,6 +4883,8 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(Color.WHITE);
         readerRoot = root;
         currentRawText = null;
+        coverPageShowing = false;
+        coverPageAvailable = false;
 
         textView = new PagedTextView(this);
         textView.setTypeface(currentTypeface());
@@ -4840,6 +4911,7 @@ public class MainActivity extends Activity {
                     progressUserMoved = true;
                     currentBook.updatedAt = System.currentTimeMillis();
                     store.upsert(currentBook);
+                    if (offset > 0) hideCoverPage();
                 }
                 updateFooter();
             }
@@ -4944,6 +5016,29 @@ public class MainActivity extends Activity {
             return true;
         });
         readingArea.addView(pdfImage, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Cover page overlay (v2.1): above text/paged image,
+        // below floating button and settings (added to root
+        // later). Taps use the normal zones: forward enters the
+        // text, centre opens settings, back stays on the cover.
+        coverPageView = new ImageView(this);
+        coverPageView.setBackgroundColor(Color.WHITE);
+        coverPageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        coverPageView.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+        coverPageView.setVisibility(View.GONE);
+        coverPageView.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_UP) {
+                float xFrac = v.getWidth() > 0
+                        ? ev.getX() / v.getWidth() : 0.5f;
+                float yFrac = v.getHeight() > 0
+                        ? ev.getY() / v.getHeight() : 0.5f;
+                handleTap(xFrac, yFrac);
+            }
+            return true;
+        });
+        readingArea.addView(coverPageView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -5791,6 +5886,13 @@ public class MainActivity extends Activity {
     private void nextPage() {
         statsLastActivityAt = System.currentTimeMillis();
         if (ttsSpeaking) stopTts(false);
+        if (coverPageShowing) {
+            // Cover is the first page: forward enters the text
+            // at its first page (already restored underneath).
+            hideCoverPage();
+            updateFooter();
+            return;
+        }
         if (isPagedImage()) {
             if (currentBook.pdfPage >= pagedImageTotal() - 1
                     && isComic()) {
@@ -5811,6 +5913,18 @@ public class MainActivity extends Activity {
     private void prevPage() {
         statsLastActivityAt = System.currentTimeMillis();
         if (ttsSpeaking) stopTts(false);
+        if (coverPageShowing) return; // cover is the first page
+        if (coverPageAvailable && !isPagedImage()
+                && textView != null
+                && textView.getCurrentPage() <= 0
+                && currentBook != null
+                && currentBook.offset <= 0) {
+            coverPageShowing = true;
+            if (coverPageView != null)
+                coverPageView.setVisibility(View.VISIBLE);
+            updateFooter();
+            return;
+        }
         if (isPagedImage()) {
             if (currentBook.pdfPage > 0) {
                 currentBook.pdfPage--;
@@ -5828,6 +5942,16 @@ public class MainActivity extends Activity {
     private void updateFooter() {
         if (footer == null || currentBook == null) return;
         String s;
+        if (coverPageShowing) {
+            footer.setText(currentBook.title + "　封面");
+            if (progressBar != null && !seekDragging) {
+                progressBar.setMax(Math.max(1,
+                        progressTotalPages() - 1));
+                progressBar.setProgress(0);
+            }
+            refreshBookmarkRibbon();
+            return;
+        }
         if (isComic()) {
             int half = comicHalf(currentBook.pdfPage);
             s = currentBook.title + "　第 " + (currentBook.pdfPage + 1) + " / "
@@ -5878,6 +6002,7 @@ public class MainActivity extends Activity {
         // write-back of a restored position.
         if (!ProgressCore.isRealJump(progressCurrentPage(), page))
             return;
+        hideCoverPage();
         progressUserMoved = true;
         if (isPagedImage()) {
             currentBook.pdfPage = Math.max(0,

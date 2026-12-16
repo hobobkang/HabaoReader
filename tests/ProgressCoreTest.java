@@ -61,6 +61,23 @@ public class ProgressCoreTest {
         check(ProgressCore.shouldStamp(true, 7200, 215, 7200, 216),
                 "PDF page turn: stamps");
 
+        // Cover as first page (v2.1): no progress shows cover,
+        // any progress jumps straight to the saved position.
+        check(ProgressCore.shouldShowCoverPage("epub", false, 0, 0),
+                "new EPUB opens on cover");
+        check(ProgressCore.shouldShowCoverPage("txt", false, 0, 0),
+                "new TXT opens on cover");
+        check(ProgressCore.shouldShowCoverPage("pdf", true, 0, 0),
+                "new PDF reflow opens on cover");
+        check(!ProgressCore.shouldShowCoverPage("epub", false, 7100, 0),
+                "EPUB with progress skips cover");
+        check(!ProgressCore.shouldShowCoverPage("pdf", true, 0, 215),
+                "PDF reflow with original-mode progress skips cover");
+        check(!ProgressCore.shouldShowCoverPage("pdf", false, 0, 0),
+                "PDF original first page is already the cover");
+        check(!ProgressCore.shouldShowCoverPage("cbz", false, 0, 0),
+                "comic first page is already the cover");
+
         System.out.println("ALL TESTS PASSED");
     }
 }
