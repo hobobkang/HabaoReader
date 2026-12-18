@@ -104,6 +104,10 @@ public class MainActivity extends Activity {
     // Bookshelf sort (LibrarySort): 最近閱讀/書名/加入時間/進度,
     // one choice shared by all shelves. Persisted.
     private int librarySort;
+    // Shelf mark filter (v2.2): 0 = 全部, 1 = 收藏,
+    // 2 = 已讀完, 3 = 未讀完. Persisted, applies inside the
+    // current shelf tab (a series shows its matching books).
+    private int libraryMarkFilter;
     // Series second level (any shelf): key of the series
     // being browsed ("book:<folder>" / "comic:<key>"), null
     // = first level. Session only, never persisted.
@@ -112,6 +116,59 @@ public class MainActivity extends Activity {
     // the same folder merge into one series cell. Default on;
     // the comic shelf always groups and ignores this.
     private boolean bookSeriesEnabled = true;
+    // Auto page turn / sleep timer (v2.2), persisted choices;
+    // 0 = off. Auto-turn runs only while reading; the sleep
+    // countdown starts when a book is opened (or when the
+    // choice changes while reading) and closes the app.
+    private int autoPageSeconds;
+    private int sleepMinutes;
+    // Dictionary mode (v2.2): 0 = 線上查, 1 = 離線查.
+    private int dictMode;
+    private volatile boolean dictDownloading = false;
+    private volatile String dictDownloadStage = "";
+    private boolean autoTurning = false;
+    private long sleepRemainingMs = 0;
+    private long sleepDeadlineAt = 0;
+    private final android.os.Handler readerTimerHandler =
+            new android.os.Handler(
+                    android.os.Looper.getMainLooper());
+    private final Runnable autoTurnTask = new Runnable() {
+        @Override public void run() {
+            if (!inReader || autoPageSeconds <= 0
+                    || currentBook == null) return;
+            boolean blocked = loading || ttsSpeaking
+                    || seekDragging
+                    || (settingsPanel != null
+                            && settingsPanel.getVisibility()
+                                    == View.VISIBLE)
+                    || (quickOverlay != null
+                            && quickOverlay.getVisibility()
+                                    == View.VISIBLE);
+            if (blocked) {
+                readerTimerHandler.postDelayed(this, 2000L);
+                return;
+            }
+            if (!coverPageShowing
+                    && progressCurrentPage()
+                            >= progressTotalPages() - 1) {
+                toast("已到最後一頁，自動翻頁停止");
+                return;
+            }
+            autoTurning = true;
+            try {
+                nextPage();
+            } finally {
+                autoTurning = false;
+            }
+            scheduleAutoTurn();
+        }
+    };
+    private final Runnable sleepTask = () -> {
+        sleepDeadlineAt = 0;
+        sleepRemainingMs = 0;
+        toast("睡眠定時到，關閉軟體");
+        exitApp();
+    };
     // Library search query (session only; empty = show all).
     private String libraryQuery = "";
     // Update check (GitHub latest release, at most once a
@@ -276,6 +333,7 @@ public class MainActivity extends Activity {
     // Settings-panel controls that the quick panel can also change;
     // kept so opening settings re-syncs them (v1.9).
     private SeekBar settingsFontBar;
+    private SeekBar[] settingsMarginBars;
     private Runnable settingsFontLabelRefresh;
     private Runnable settingsVerticalRefresh;
     private Runnable settingsS2tRefresh;
@@ -500,7 +558,15 @@ public class MainActivity extends Activity {
                 safeInt("libraryShelf", 0)));
         librarySort = LibrarySort.clamp(
                 safeInt("librarySort", LibrarySort.RECENT));
+        libraryMarkFilter = Math.max(0, Math.min(3,
+                safeInt("libraryMarkFilter", 0)));
         bookSeriesEnabled = safeBool("bookSeriesEnabled", true);
+        autoPageSeconds = Math.max(0, Math.min(300,
+                safeInt("autoPageSeconds", 0)));
+        sleepMinutes = Math.max(0, Math.min(600,
+                safeInt("sleepMinutes", 0)));
+        dictMode = Math.max(0, Math.min(1,
+                safeInt("dictMode", 0)));
         floatBtnXFrac = safeFloat("floatBtnXFrac", -1f);
         floatBtnYFrac = safeFloat("floatBtnYFrac", -1f);
         autoSync = safeBool("autoSync", false);
@@ -673,6 +739,17 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        // Auto-turn pauses with the app; the sleep countdown
+        // keeps its remaining time for the next resume
+        // instead of closing the app from the background.
+        readerTimerHandler.removeCallbacks(autoTurnTask);
+        if (sleepDeadlineAt > 0) {
+            sleepRemainingMs = Math.max(0,
+                    sleepDeadlineAt
+                            - System.currentTimeMillis());
+            readerTimerHandler.removeCallbacks(sleepTask);
+            sleepDeadlineAt = 0;
+        }
         flushStats();
         saveProgress();
     }
@@ -685,11 +762,19 @@ public class MainActivity extends Activity {
         if (inReader) {
             statsHandler.removeCallbacks(statsTick);
             statsHandler.postDelayed(statsTick, 30 * 1000L);
+            scheduleAutoTurn();
+            if (sleepRemainingMs > 0) {
+                sleepDeadlineAt = System.currentTimeMillis()
+                        + sleepRemainingMs;
+                readerTimerHandler.postDelayed(sleepTask,
+                        sleepRemainingMs);
+            }
         }
     }
 
     @Override protected void onDestroy() {
         stopTts(true);
+        stopReaderTimers();
         autoSyncHandler.removeCallbacks(autoSyncTask);
         statsHandler.removeCallbacks(statsTick);
         super.onDestroy();
@@ -734,49 +819,70 @@ public class MainActivity extends Activity {
         toast("已開啟自動同步（開啟軟體期間每 10 分鐘）");
     }
 
+    // v2.2 sync choices are two mutually exclusive pairs
+    // (Kang): sync mode = 書檔與進度同步 / 串流模式（僅進度
+    // 同步）, and comics = 不同步 / 跟隨同步模式. They map
+    // onto the existing per-device switches (streamingMode /
+    // comicNoSync prefs), so an old setting carries over with
+    // no reset and sync behaviour itself is unchanged: the
+    // old 串流開 = 串流模式, 串流關 = 書檔與進度同步; the old
+    // 漫畫完全不同步開 = 漫畫不同步, 關 = 跟隨同步模式.
+    // Auto-sync stays a separate timing switch. Each option
+    // button's tag says which side of its pair it is.
     private void refreshComicNoSyncButtons() {
-        boolean on = sync.isComicNoSync();
-        for (Button b : comicNoSyncButtons)
-            styleOptionButton(b, on,
-                    "漫畫完全不同步：" + (on ? "開啟" : "關閉"));
+        boolean noSync = sync.isComicNoSync();
+        for (Button b : comicNoSyncButtons) {
+            boolean isNoSyncSide = Boolean.TRUE.equals(b.getTag());
+            styleOptionButton(b, isNoSyncSide == noSync,
+                    isNoSyncSide ? "漫畫不同步" : "漫畫跟隨同步模式");
+        }
     }
 
-    private void toggleComicNoSync() {
-        boolean on = !sync.isComicNoSync();
-        sync.setComicNoSync(on);
+    private void setComicNoSyncChoice(boolean noSync) {
+        if (noSync == sync.isComicNoSync()) return;
+        sync.setComicNoSync(noSync);
         refreshComicNoSyncButtons();
         refreshSyncViews();
-        toast(on
-                ? "已開啟漫畫完全不同步：漫畫進度不進雲端、不上傳、"
+        toast(noSync
+                ? "漫畫改為不同步：漫畫進度不進雲端、不上傳、"
                 + "不下載，刪除也不傳（閱讀統計時間仍同步）；"
                 + "雲端舊漫畫保留不自動刪除"
-                : "已關閉漫畫完全不同步：漫畫恢復照常同步");
+                : "漫畫改為跟隨同步模式：跟著上面的同步模式走，"
+                + "下次同步時漫畫照該模式上傳／下載或點開才抓");
     }
 
     private void refreshStreamingButtons() {
-        boolean on = sync.isStreamingMode();
-        for (Button b : streamingButtons)
-            styleOptionButton(b, on,
-                    "串流模式（雲端書不下載，點開才抓）："
-                    + (on ? "開啟" : "關閉"));
+        boolean streaming = sync.isStreamingMode();
+        for (Button b : streamingButtons) {
+            boolean isStreamingSide =
+                    Boolean.TRUE.equals(b.getTag());
+            styleOptionButton(b, isStreamingSide == streaming,
+                    isStreamingSide
+                            ? "串流模式（僅進度同步）"
+                            : "書檔與進度同步");
+        }
     }
 
-    private void toggleStreamingMode() {
-        boolean on = !sync.isStreamingMode();
-        sync.setStreamingMode(on);
+    private void setSyncModeChoice(boolean streaming) {
+        if (streaming == sync.isStreamingMode()) return;
+        sync.setStreamingMode(streaming);
         refreshStreamingButtons();
         refreshSyncViews();
-        toast(on
-                ? "已開啟串流模式：同步只同步進度／書籤／畫線／"
-                + "統計，不下載雲端書檔；書櫃照常顯示雲端書，"
-                + "點開才抓那一本到暫存閱讀，關閉後清除。"
-                + "本機新書照常上傳，已下載的書不受影響"
-                : "已關閉串流模式：下次同步恢復下載雲端書");
-        // Turning it off should bring the books down without
-        // making the user hunt for the sync button; turning it
-        // on needs no sync (nothing to undo, downloaded books
-        // stay). In the reader, leave sync to the usual paths.
-        if (!on && !inReader && sync.getFolderUri() != null)
+        toast(streaming
+                ? "已改為串流模式（僅進度同步）：同步只同步進度／"
+                + "書籤／畫線／統計，不下載雲端書檔；書櫃照常"
+                + "顯示雲端書，點開才抓那一本到暫存閱讀，"
+                + "關閉後清除。本機新書照常上傳，已下載的書"
+                + "不受影響"
+                : "已改為書檔與進度同步：現在開始同步，把雲端書"
+                + "下載到這台裝置，本機新書也會上傳");
+        // Switching back to 書檔與進度同步 should bring the
+        // books down without making the user hunt for the sync
+        // button; switching to streaming needs no sync (nothing
+        // to undo, downloaded books stay). In the reader, leave
+        // sync to the usual paths.
+        if (!streaming && !inReader
+                && sync.getFolderUri() != null)
             runSyncUser();
         else if (!inReader)
             refreshLibraryOrSettings();
@@ -1006,7 +1112,11 @@ public class MainActivity extends Activity {
                 .putBoolean("libraryCoverMode", libraryCoverMode)
                 .putInt("libraryShelf", libraryShelf)
                 .putInt("librarySort", librarySort)
+                .putInt("libraryMarkFilter", libraryMarkFilter)
                 .putBoolean("bookSeriesEnabled", bookSeriesEnabled)
+                .putInt("autoPageSeconds", autoPageSeconds)
+                .putInt("sleepMinutes", sleepMinutes)
+                .putInt("dictMode", dictMode)
                 .putFloat("floatBtnXFrac", floatBtnXFrac)
                 .putFloat("floatBtnYFrac", floatBtnYFrac)
                 .apply();
@@ -1341,7 +1451,7 @@ public class MainActivity extends Activity {
             }
             TextView note = label(
                     "5 分鐘沒翻頁自動暫停計時；統計會隨進度同步"
-                    + "到其他裝置（漫畫完全不同步時漫畫統計仍同步）",
+                    + "到其他裝置（漫畫不同步時漫畫統計仍同步）",
                     12);
             note.setPadding(0, dp(12), 0, 0);
             root.addView(note);
@@ -1738,6 +1848,47 @@ public class MainActivity extends Activity {
             sortLp.setMargins(dp(2), dp(2), dp(2), dp(2));
             root.addView(sortBtn, sortLp);
         }
+        // Mark filter (v2.2): 全部/收藏/已讀完/未讀完 inside
+        // the current shelf tab.
+        {
+            String[] markNames = {"全部", "★收藏", "已讀完",
+                    "未讀完"};
+            int[] markCounts = new int[4];
+            for (BookStore.Book b : allBooks) {
+                String sh = BookFormats.shelfOf(b.format,
+                        b.shelf, b.comicFolder);
+                if (libraryShelf == 1
+                        && !BookFormats.SHELF_BOOK.equals(sh))
+                    continue;
+                if (libraryShelf == 2
+                        && !BookFormats.SHELF_COMIC.equals(sh))
+                    continue;
+                markCounts[0]++;
+                if (b.favorite) markCounts[1]++;
+                if (b.finished) markCounts[2]++;
+                else markCounts[3]++;
+            }
+            Button[] markBtns = new Button[4];
+            for (int i = 0; i < 4; i++) {
+                final int idx = i;
+                Button mb = bigButton("");
+                mb.setTextSize(14);
+                mb.setMinHeight(dp(44));
+                styleOptionButton(mb, libraryMarkFilter == i,
+                        markNames[i] + " " + markCounts[i]);
+                fitSingleLine(mb, 14);
+                mb.setOnClickListener(v -> {
+                    if (libraryMarkFilter == idx) return;
+                    libraryMarkFilter = idx;
+                    librarySeriesKey = null;
+                    saveSettings();
+                    showLibrary();
+                });
+                markBtns[i] = mb;
+            }
+            root.addView(row(markBtns[0], markBtns[1],
+                    markBtns[2], markBtns[3]));
+        }
         List<BookStore.Book> books = new ArrayList<>();
         for (BookStore.Book b : allBooks) {
             String shelf = BookFormats.shelfOf(b.format, b.shelf, b.comicFolder);
@@ -1747,7 +1898,8 @@ public class MainActivity extends Activity {
                     || (libraryShelf == 2
                     && BookFormats.SHELF_COMIC.equals(shelf)))
                     && ReaderExtras.libraryMatches(b.title,
-                            b.sourceFolder, libraryQuery))
+                            b.sourceFolder, libraryQuery)
+                    && markFilterMatches(b))
                 books.add(b);
         }
         LibrarySort.sortBooks(books, librarySort);
@@ -1761,7 +1913,11 @@ public class MainActivity extends Activity {
                     : !libraryQuery.isEmpty()
                             ? "找不到符合「" + libraryQuery
                                     + "」的書，點上方「清除」看全部。"
-                            : "這個書櫃目前沒有書。", 16));
+                            : libraryMarkFilter == 1
+                                    ? "這個書櫃還沒有收藏的書。長按書籍進入多選可標記收藏。"
+                                    : libraryMarkFilter == 2
+                                    ? "這個書櫃還沒有標記已讀完的書。長按書籍進入多選可標記。"
+                                    : "這個書櫃目前沒有書。", 16));
         } else if (libraryShelf == 2) {
             buildComicShelf(root, books);
         } else if (bookSeriesEnabled) {
@@ -1774,7 +1930,7 @@ public class MainActivity extends Activity {
         }
         root.addView(label(librarySelectMode
                 ? "多選模式：點按勾選／取消，系列整組勾選；下方可全選、移櫃或刪除所選。"
-                : "小提示：閱讀時點按翻頁（區域可在設定調整）、點中央開設定，音量鍵也可翻頁。長按書籍或系列進入多選，可批次刪除或移到書籍櫃／漫畫櫃（同步後其他裝置一併更新）。", 14));
+                : "小提示：閱讀時點按翻頁（區域可在設定調整）、點中央開設定，音量鍵也可翻頁。長按書籍或系列進入多選，可標記收藏／已讀完、批次刪除或移到書籍櫃／漫畫櫃（同步後其他裝置一併更新）。", 14));
         // Fixed bottom bar (v1.11, stats added Kang): five
         // actions in two rows — 開啟書籍/閱讀統計/設定 above,
         // 立即同步/關閉軟體 below — always reachable however
@@ -1904,7 +2060,8 @@ public class MainActivity extends Activity {
                     + (b.updatedAt > 0
                     ? "・" + fmt.format(new Date(b.updatedAt)) : "")
                     + SyncCore.cloudShelfSuffix(!b.uri.isEmpty(),
-                            sync.isStreamingMode());
+                            sync.isStreamingMode())
+                    + marksSuffix(b);
             it.click = () -> openLibraryBook(b);
             it.longClick = v -> enterSelectMode(it);
             items.add(it);
@@ -2012,7 +2169,8 @@ public class MainActivity extends Activity {
                 continue;
             }
             items.add(seriesItem(s, s.coverBook(),
-                    "共" + s.books.size() + "集"));
+                    "共" + s.books.size() + "集"
+                        + seriesMarksSuffix(s.books)));
         }
         buildLibraryItems(root, items);
     }
@@ -2059,7 +2217,8 @@ public class MainActivity extends Activity {
                 continue;
             }
             if (s.key.startsWith("book:")) {
-                String meta = "共" + s.books.size() + "本";
+                String meta = "共" + s.books.size() + "本"
+                        + seriesMarksSuffix(s.books);
                 BookStore.Book recent = BookSeries.recentBook(s);
                 if (recent != null)
                     meta += "・最近一本 " + String.format(
@@ -2069,7 +2228,8 @@ public class MainActivity extends Activity {
                         BookSeries.coverBook(s), meta));
             } else {
                 items.add(seriesItem(s, s.coverBook(),
-                        "共" + s.books.size() + "集"));
+                        "共" + s.books.size() + "集"
+                        + seriesMarksSuffix(s.books)));
             }
         }
         buildLibraryItems(root, items);
@@ -2146,7 +2306,7 @@ public class MainActivity extends Activity {
             new AlertDialog.Builder(this)
                     .setTitle("尚未下載")
                     .setMessage("《" + b.title + "》在漫畫櫃，"
-                            + "而「漫畫完全不同步」開啟中，"
+                            + "而漫畫設定為「不同步」，"
                             + "一般同步不會下載它"
                             + (sync.isStreamingMode()
                             ? "，串流模式也不會抓它" : "")
@@ -2405,6 +2565,90 @@ public class MainActivity extends Activity {
     // single-book long-press delete). Original-library files
     // are never deleted; manual re-open revives a book.
 
+    private boolean markFilterMatches(BookStore.Book b) {
+        switch (libraryMarkFilter) {
+            case 1: return b.favorite;
+            case 2: return b.finished;
+            case 3: return !b.finished;
+            default: return true;
+        }
+    }
+
+    private static String marksSuffix(BookStore.Book b) {
+        String s = "";
+        if (b.favorite) s += "・★收藏";
+        if (b.finished) s += "・已讀完";
+        return s;
+    }
+
+    private static String seriesMarksSuffix(
+            List<BookStore.Book> books) {
+        int fav = 0, fin = 0;
+        for (BookStore.Book b : books) {
+            if (b.favorite) fav++;
+            if (b.finished) fin++;
+        }
+        String s = "";
+        if (fav > 0) s += "・★收藏 " + fav + " 本";
+        if (fin > 0) s += "・已讀完 " + fin + " 本";
+        return s;
+    }
+
+    /** Set/clear 讀完 or 收藏 on books (null = leave that
+     *  flag). Stamps marksUpdatedAt so the change wins the
+     *  sync merge; progress is untouched. */
+    private void setBookMarks(List<BookStore.Book> targets,
+            Boolean finished, Boolean favorite) {
+        if (targets.isEmpty()) {
+            toast("尚未勾選任何書");
+            return;
+        }
+        List<BookStore.Book> list = store.load();
+        long now = System.currentTimeMillis();
+        int changed = 0;
+        for (BookStore.Book x : list) {
+            for (BookStore.Book b : targets) {
+                if (SyncCore.sameBook(b.toRecord(),
+                        x.toRecord())) {
+                    if (finished != null) x.finished = finished;
+                    if (favorite != null) x.favorite = favorite;
+                    x.marksUpdatedAt = now;
+                    changed++;
+                    break;
+                }
+            }
+        }
+        store.save(list);
+        if (currentBook != null) {
+            for (BookStore.Book x : list)
+                if (SyncCore.sameBook(currentBook.toRecord(),
+                        x.toRecord())) {
+                    currentBook.finished = x.finished;
+                    currentBook.favorite = x.favorite;
+                    currentBook.marksUpdatedAt =
+                            x.marksUpdatedAt;
+                    break;
+                }
+        }
+        boolean allExcludedComics = sync.isComicNoSync()
+                && !targets.isEmpty();
+        if (allExcludedComics)
+            for (BookStore.Book b : targets)
+                if (!SyncCore.isComicShelf(b.toRecord()))
+                    allExcludedComics = false;
+        toast("已更新 " + changed + " 本的標記"
+                + (allExcludedComics
+                        ? "（漫畫不同步，標記只留在這台）"
+                        : sync.getFolderUri() != null
+                                ? "，同步後其他裝置一併更新"
+                                : ""));
+        if (!allExcludedComics
+                && sync.getFolderUri() != null)
+            runSync(() -> {
+                if (!inReader) refreshLibraryOrSettings();
+            });
+    }
+
     private List<String> selectionKeys(BookStore.Book b) {
         List<String> keys = new ArrayList<>();
         if (!b.hash.isEmpty()) keys.add("h:" + b.hash);
@@ -2500,6 +2744,36 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         moveLp.topMargin = dp(6);
         bar.addView(moveRow, moveLp);
+        // Mark selected books 收藏 / 已讀完 (v2.2); tapping
+        // again clears when every selected book has the mark.
+        List<BookStore.Book> selForMarks = selectedBooks();
+        boolean allFav = !selForMarks.isEmpty();
+        boolean allFin = !selForMarks.isEmpty();
+        for (BookStore.Book b : selForMarks) {
+            if (!b.favorite) allFav = false;
+            if (!b.finished) allFin = false;
+        }
+        Button favBtn = headerButton(
+                allFav ? "取消收藏" : "標記收藏");
+        final boolean toFav = !allFav;
+        favBtn.setOnClickListener(v -> {
+            setBookMarks(selectedBooks(), null, toFav);
+            refreshLibraryPreservingScroll();
+        });
+        Button finBtn = headerButton(
+                allFin ? "取消已讀完" : "標記已讀完");
+        final boolean toFin = !allFin;
+        finBtn.setOnClickListener(v -> {
+            setBookMarks(selectedBooks(), toFin, null);
+            refreshLibraryPreservingScroll();
+        });
+        LinearLayout marksRow = row(favBtn, finBtn);
+        LinearLayout.LayoutParams marksLp =
+                new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        marksLp.topMargin = dp(6);
+        bar.addView(marksRow, marksLp);
         Button cancelBtn = headerButton("取消");
         cancelBtn.setOnClickListener(v -> exitSelectMode());
         Button deleteBtn = headerButton(
@@ -2544,7 +2818,7 @@ public class MainActivity extends Activity {
                 ? "漫畫櫃" : "書籍櫃")
                 + (sync.isComicNoSync()
                         && BookFormats.SHELF_COMIC.equals(shelf)
-                        ? "（漫畫完全不同步開啟中，不會同步到其他裝置）"
+                        ? "（漫畫設定為不同步，不會同步到其他裝置）"
                         : "，同步後其他裝置一併更新"));
         showLibrary();
         if (sync.getFolderUri() != null)
@@ -2573,7 +2847,7 @@ public class MainActivity extends Activity {
             else anyBook = true;
         }
         String deleteSyncNote = comicNoSync && anyComic && !anyBook
-                ? "・漫畫完全不同步開啟中：這次刪除不會傳到雲端"
+                ? "・漫畫設定為不同步：這次刪除不會傳到雲端"
                 + "或其他裝置，雲端舊漫畫保留\n"
                 : comicNoSync && anyComic
                 ? "・書籍櫃的書同步時雲端一併刪除；漫畫完全"
@@ -2638,7 +2912,7 @@ public class MainActivity extends Activity {
         librarySeriesKey = null;
         toast(sync.isComicNoSync()
                 ? "已刪除 " + selected.size()
-                + " 本（漫畫完全不同步開啟中，漫畫的刪除"
+                + " 本（漫畫設定為不同步，漫畫的刪除"
                 + "不會傳到雲端或其他裝置）"
                 : "已刪除 " + selected.size()
                 + " 本；按下同步後雲端書檔與進度一併刪除，"
@@ -3403,19 +3677,21 @@ public class MainActivity extends Activity {
     private String syncSectionText() {
         String auto = "\n自動同步：" + (autoSync
                 ? "開啟（開啟軟體期間每 10 分鐘；軟體關閉後不背景同步）" : "關閉")
-                + "\n漫畫完全不同步：" + (sync.isComicNoSync()
-                        ? "開啟（漫畫櫃的書進度不寫入雲端、不上傳、"
-                        + "不下載，刪除與書籤也不傳；已在雲端的"
-                        + "舊漫畫不會自動刪除，要刪請到雲端資料夾"
-                        + "手動刪除）"
-                        : "關閉（漫畫照常同步）")
-                + "\n串流模式：" + (sync.isStreamingMode()
-                        ? "開啟（不下載雲端書檔，點開才抓到暫存；"
-                        + "進度／書籤／畫線／統計照常同步，"
-                        + "本機新書照常上傳）"
-                        : "關閉（雲端書照常下載）");
+                + "\n同步模式：" + (sync.isStreamingMode()
+                        ? "串流模式（僅進度同步；不下載雲端書檔，"
+                        + "點開才抓到暫存、看完清暫存；進度／"
+                        + "書籤／畫線／統計照常同步，本機新書"
+                        + "照常上傳）"
+                        : "書檔與進度同步（本機新書上傳雲端，"
+                        + "雲端書下載到這台裝置）")
+                + "\n漫畫：" + (sync.isComicNoSync()
+                        ? "不同步（漫畫櫃的書進度不寫入雲端、"
+                        + "不上傳、不下載，刪除與書籤也不傳；"
+                        + "已在雲端的舊漫畫不會自動刪除，要刪"
+                        + "請到雲端資料夾手動刪除）"
+                        : "跟隨同步模式（跟著上面的同步模式走）");
         String notice = "\n同步會把書庫的書與閱讀進度上傳到你選的雲端資料夾；"
-                + "其他裝置選同一個資料夾，就會自動下載書並接上進度。"
+                + "其他裝置選同一個資料夾，就會依上面的同步模式取得書並接上進度。"
                 + "自動同步開啟時新書也會上傳，請留意雲端空間與流量。"
                 + "\n下載的書只存入本地同步目錄，不會寫入原始書庫。";
         if (sync.getFolderUri() == null) {
@@ -3447,10 +3723,11 @@ public class MainActivity extends Activity {
         return SyncStatusText.summary(sync.getLastStatus(), folder, when)
                 + "\n自動同步：" + (autoSync
                         ? "開啟（開啟軟體期間每 10 分鐘）" : "關閉")
-                + (sync.isComicNoSync()
-                        ? "\n漫畫完全不同步：開啟" : "")
-                + (sync.isStreamingMode()
-                        ? "\n串流模式：開啟（雲端書點開才抓）" : "");
+                + "\n同步模式：" + (sync.isStreamingMode()
+                        ? "串流模式（僅進度同步，雲端書點開才抓）"
+                        : "書檔與進度同步")
+                + "\n漫畫：" + (sync.isComicNoSync()
+                        ? "不同步" : "跟隨同步模式");
     }
 
     private void refreshSyncViews() {
@@ -3552,6 +3829,71 @@ public class MainActivity extends Activity {
         root.addView(row(cloudButton(SyncManager.CLOUD_ONEDRIVE),
                 cloudButton(SyncManager.CLOUD_OTHER)));
         refreshCloudButtons();
+        // v2.2: sync mode is one of two (Kang), not a streaming
+        // on/off toggle. Both directions are spelled out:
+        // local new books go up in BOTH modes; only the
+        // download side differs.
+        root.addView(label("同步模式（二選一）", 15));
+        Button fullSyncBtn = bigButton("");
+        fullSyncBtn.setTextSize(15);
+        fullSyncBtn.setTag(Boolean.FALSE);
+        fullSyncBtn.setOnClickListener(
+                v -> setSyncModeChoice(false));
+        streamingButtons.add(fullSyncBtn);
+        Button streamingBtn = bigButton("");
+        streamingBtn.setTextSize(15);
+        streamingBtn.setTag(Boolean.TRUE);
+        streamingBtn.setOnClickListener(
+                v -> setSyncModeChoice(true));
+        streamingButtons.add(streamingBtn);
+        root.addView(row(fullSyncBtn, streamingBtn));
+        refreshStreamingButtons();
+        root.addView(label("書檔與進度同步：本機新書上傳到雲端，"
+                + "雲端書下載到這台裝置，閱讀進度、書籤、畫線"
+                + "與統計一起同步。\n"
+                + "串流模式（僅進度同步）：進度、書籤、畫線與"
+                + "統計照常同步，本機新書照常上傳；雲端書不"
+                + "下載到這台裝置，書櫃照常顯示雲端所有的書"
+                + "（標示「雲端」，沒有封面時顯示書名占位，"
+                + "不會為了封面下載整本），點開一本才把那一本"
+                + "抓到暫存閱讀，關閉或換書後自動清除暫存，"
+                + "下次點開再抓一次（需要網路）。已經下載到這台"
+                + "裝置的書不會自動刪除，照常開啟；要清出空間"
+                + "請另外刪除。CBR／CB7 等格式不支援串流，"
+                + "點開時會說明並可改單本下載。\n"
+                + "重要：想用串流模式，請先在這裡選好，再按"
+                + "同步，不要先同步。自動同步若開啟，開啟軟體"
+                + "時也會自動同步，所以請先來這裡選。", 14));
+        // Comics: 不同步 / 跟隨同步模式 (v2.2), default
+        // 不同步. 跟隨 means comics obey the mode above
+        // (upload+download, or tap-to-fetch streaming).
+        root.addView(label("漫畫（二選一）", 15));
+        Button comicNoSyncBtn = bigButton("");
+        comicNoSyncBtn.setTextSize(15);
+        comicNoSyncBtn.setTag(Boolean.TRUE);
+        comicNoSyncBtn.setOnClickListener(
+                v -> setComicNoSyncChoice(true));
+        comicNoSyncButtons.add(comicNoSyncBtn);
+        Button comicFollowBtn = bigButton("");
+        comicFollowBtn.setTextSize(15);
+        comicFollowBtn.setTag(Boolean.FALSE);
+        comicFollowBtn.setOnClickListener(
+                v -> setComicNoSyncChoice(false));
+        comicNoSyncButtons.add(comicFollowBtn);
+        root.addView(row(comicNoSyncBtn, comicFollowBtn));
+        refreshComicNoSyncButtons();
+        root.addView(label("漫畫不同步：漫畫櫃的書完全不同步，"
+                + "進度不寫入雲端、不上傳檔案、不下載雲端"
+                + "漫畫，刪除與書籤也不傳到其他裝置（本機進度"
+                + "照常保留；閱讀統計時間仍跨裝置同步）。已在"
+                + "雲端的舊漫畫不會自動刪除，要刪請到雲端資料夾"
+                + "手動刪除。\n"
+                + "漫畫跟隨同步模式：漫畫跟著上面的同步模式走"
+                + "——書檔與進度同步時上傳與下載，串流模式時"
+                + "點開才抓到暫存。漫畫檔案通常很大，選跟隨"
+                + "前請留意雲端空間與流量。", 14));
+        // Auto-sync is only about WHEN sync runs; it does not
+        // change what the mode above moves.
         Button autoSyncBtn = bigButton("");
         autoSyncBtn.setTextSize(15);
         autoSyncBtn.setOnClickListener(v -> toggleAutoSync());
@@ -3562,55 +3904,6 @@ public class MainActivity extends Activity {
         autoLp.setMargins(dp(2), dp(2), dp(2), dp(2));
         root.addView(autoSyncBtn, autoLp);
         refreshAutoSyncButtons();
-        // 漫畫完全不同步 (Kang): comic files are large, so the
-        // comic shelf can be excluded from sync entirely.
-        Button comicNoSyncBtn = bigButton("");
-        comicNoSyncBtn.setTextSize(15);
-        comicNoSyncBtn.setOnClickListener(v -> toggleComicNoSync());
-        comicNoSyncButtons.add(comicNoSyncBtn);
-        LinearLayout.LayoutParams comicLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        comicLp.setMargins(dp(2), dp(2), dp(2), dp(2));
-        root.addView(comicNoSyncBtn, comicLp);
-        refreshComicNoSyncButtons();
-        root.addView(label("開啟後，漫畫櫃的書完全不同步：進度不寫入"
-                + "雲端、不上傳檔案、不下載雲端漫畫，刪除與書籤"
-                + "也不傳到其他裝置（本機進度照常保留；閱讀統計"
-                + "時間仍跨裝置同步）。已在"
-                + "雲端的舊漫畫不會自動刪除，要刪請到雲端資料夾"
-                + "手動刪除。關閉後漫畫恢復照常同步。", 14));
-        // 串流模式 (background vc65): cloud books stay in the
-        // cloud; sync carries progress/bookmarks/highlights/
-        // stats only, tapping a cloud book fetches just it to
-        // cache. Default off, per device.
-        Button streamingBtn = bigButton("");
-        streamingBtn.setTextSize(15);
-        streamingBtn.setOnClickListener(
-                v -> toggleStreamingMode());
-        streamingButtons.add(streamingBtn);
-        LinearLayout.LayoutParams streamingLp =
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT);
-        streamingLp.setMargins(dp(2), dp(2), dp(2), dp(2));
-        root.addView(streamingBtn, streamingLp);
-        refreshStreamingButtons();
-        root.addView(label("重要：請先開啟串流模式，再按同步，"
-                + "不要先同步。自動同步若開啟，開啟軟體時也會"
-                + "自動同步，所以請先來這裡開啟串流。已經下載"
-                + "到這台裝置的書不會自動刪除；要清出空間請"
-                + "另外刪除，串流只會擋住之後的下載。"
-                + "開啟後，同步只同步進度、書籤、畫線與"
-                + "閱讀統計，不下載雲端書檔，省空間也省流量。"
-                + "書櫃照常顯示雲端所有的書（標示「雲端」，"
-                + "沒有封面時顯示書名占位，不會為了封面下載整本）；"
-                + "點開一本才把那一本抓到暫存閱讀，關閉或換書後"
-                + "自動清除暫存，下次點開再抓一次（需要網路）。"
-                + "本機新書照常上傳到雲端給其他裝置，已下載的書"
-                + "不受影響、照常開啟。CBR／CB7 等格式不支援串流，"
-                + "點開時會說明並可改單本下載；漫畫完全不同步"
-                + "開啟時，漫畫櫃的書仍不串流抓取。", 14));
         // No progress strip here: feedback lives in the always-visible
         // sticky settings header / library bottom area (v1.4), so it is
         // on screen whichever manual-sync button was pressed.
@@ -4173,12 +4466,20 @@ public class MainActivity extends Activity {
      *  full diagnostic counts are in the settings sync section. */
     private static String compactFeedback(String text) {
         if (text == null) return "";
+        String line = text;
         int cut = text.indexOf("（雲端資料夾列舉到");
-        if (cut > 0) return text.substring(0, cut) + "（詳情見設定）";
-        cut = text.indexOf("（雲端 ");
-        if (cut > 0 && text.startsWith("同步失敗"))
-            return text.substring(0, cut) + "（詳情見設定）";
-        return text;
+        if (cut > 0) line = text.substring(0, cut) + "（詳情見設定）";
+        else {
+            cut = text.indexOf("（雲端 ");
+            if (cut > 0 && text.startsWith("同步失敗"))
+                line = text.substring(0, cut) + "（詳情見設定）";
+        }
+        // Drive can lag minutes behind another device's progress
+        // file (v2.2 vc70): a finished sync says so on the home
+        // line too, not only in the settings summary.
+        if (line.startsWith("同步完成"))
+            line += "\n" + SyncStatusText.CLOUD_DELAY_HINT;
+        return line;
     }
 
     private void setSyncFeedback(int percent, String text) {
@@ -4776,13 +5077,21 @@ public class MainActivity extends Activity {
         // restoring, so a stale library snapshot (or duplicate copy)
         // cannot resurrect old progress on close/sync.
         for (BookStore.Book b : store.load()) {
-            if (SyncCore.sameBook(book.toRecord(), b.toRecord())
-                    && b.updatedAt > book.updatedAt) {
+            if (!SyncCore.sameBook(book.toRecord(),
+                    b.toRecord())) continue;
+            if (b.updatedAt > book.updatedAt) {
                 String uri = book.uri;
                 book.applyRecord(b.toRecord());
                 if (!uri.isEmpty()) book.uri = uri;
-                break;
             }
+            // Marks can be newer than the progress record
+            // (marked on another device without reading).
+            if (b.marksUpdatedAt > book.marksUpdatedAt) {
+                book.finished = b.finished;
+                book.favorite = b.favorite;
+                book.marksUpdatedAt = b.marksUpdatedAt;
+            }
+            break;
         }
         stopTts(false);
         flushStats();
@@ -4808,6 +5117,8 @@ public class MainActivity extends Activity {
         }
         maybeShowCoverPage(book);
         applyLight(false);
+        scheduleAutoTurn();
+        startSleepTimer();
     }
 
     /**
@@ -5053,8 +5364,12 @@ public class MainActivity extends Activity {
         bottomBar.setOrientation(LinearLayout.VERTICAL);
         bottomBar.setBackgroundColor(Color.WHITE);
         progressBar = new SeekBar(this);
-        progressBar.setMinHeight(dp(48));
-        progressBar.setPadding(dp(20), dp(12), dp(20), dp(8));
+        // v2.2 (Kang approved mockup): top/bottom whitespace
+        // around the progress bar cut to a third, tight against
+        // the page-number row, giving the height back to the
+        // text. Horizontal drag range (side padding) unchanged.
+        progressBar.setMinHeight(dp(44));
+        progressBar.setPadding(dp(20), dp(2), dp(20), dp(0));
         progressBar.setProgressTintList(ColorStateList.valueOf(Color.BLACK));
         progressBar.setThumbTintList(ColorStateList.valueOf(Color.BLACK));
         progressBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -5076,7 +5391,7 @@ public class MainActivity extends Activity {
         footer.setTextSize(13);
         footer.setTextColor(Color.DKGRAY);
         footer.setGravity(Gravity.CENTER);
-        footer.setPadding(dp(8), dp(0), dp(8), dp(6));
+        footer.setPadding(dp(8), dp(0), dp(8), dp(2));
         // Double-tap the centred page display to jump to a typed page
         // number (v1.9). A single tap does nothing (and never turns a
         // page: the footer is outside the reading views).
@@ -5822,7 +6137,7 @@ public class MainActivity extends Activity {
                         + "（圖片），字體/直橫排/簡轉繁不適用，"
                         + "畫線請用書籤（PDF 切換重排模式可畫線）。"
                         + "點小視窗外任意處關閉。"
-                : "長按文字拖選可畫線。點小視窗外任意處關閉。");
+                : "長按文字拖選可查字典或畫線。點小視窗外任意處關閉。");
     }
 
     /** Double-tap on the footer page display: type a page number. */
@@ -5865,6 +6180,115 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** Double-tap a margin name (v2.2): type the dp value
+     *  directly instead of dragging the slider. Range is the
+     *  same 0..128dp as the slider; out-of-range input is
+     *  clamped, and the slider + label follow the typed value. */
+    private void showMarginInputDialog(int which, String name,
+            Runnable refreshMargin) {
+        int current = which == 0 ? marginTopDp
+                : which == 1 ? marginBottomDp
+                : which == 2 ? marginLeftDp : marginRightDp;
+        final EditText input = new EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        input.setText(String.valueOf(current));
+        input.setSelectAllOnFocus(true);
+        input.setTextSize(20);
+        int pad = dp(20);
+        input.setPadding(pad, dp(12), pad, dp(12));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(name + "距離")
+                .setMessage("輸入 0–" + ReaderLayout.MARGIN_MAX_DP
+                        + " 之間的數值（dp），超出範圍會自動調整。"
+                        + "也可以用滑桿調整。")
+                .setView(input)
+                .setPositiveButton("確定", (d, w) -> {
+                    int v;
+                    try {
+                        v = Integer.parseInt(
+                                input.getText().toString().trim());
+                    } catch (Exception e) {
+                        toast("請輸入數值（0–"
+                                + ReaderLayout.MARGIN_MAX_DP + "）");
+                        return;
+                    }
+                    v = ReaderLayout.clampMarginDp(v);
+                    if (which == 0) marginTopDp = v;
+                    else if (which == 1) marginBottomDp = v;
+                    else if (which == 2) marginLeftDp = v;
+                    else marginRightDp = v;
+                    if (settingsMarginBars != null
+                            && settingsMarginBars[which] != null)
+                        settingsMarginBars[which]
+                                .setProgress(v / 2);
+                    if (refreshMargin != null) refreshMargin.run();
+                    saveSettings();
+                    applyTextLayout();
+                    applyMarginsToPagedImage();
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.show();
+        input.requestFocus();
+        input.post(() -> {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                            getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null)
+                imm.showSoftInput(input,
+                        android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+
+    private void scheduleAutoTurn() {
+        readerTimerHandler.removeCallbacks(autoTurnTask);
+        if (inReader && autoPageSeconds > 0
+                && currentBook != null)
+            readerTimerHandler.postDelayed(autoTurnTask,
+                    autoPageSeconds * 1000L);
+    }
+
+    private void startSleepTimer() {
+        readerTimerHandler.removeCallbacks(sleepTask);
+        sleepDeadlineAt = 0;
+        sleepRemainingMs = 0;
+        if (inReader && sleepMinutes > 0) {
+            sleepRemainingMs = sleepMinutes * 60_000L;
+            sleepDeadlineAt = System.currentTimeMillis()
+                    + sleepRemainingMs;
+            readerTimerHandler.postDelayed(sleepTask,
+                    sleepRemainingMs);
+        }
+    }
+
+    private void stopReaderTimers() {
+        readerTimerHandler.removeCallbacks(autoTurnTask);
+        readerTimerHandler.removeCallbacks(sleepTask);
+        sleepDeadlineAt = 0;
+        sleepRemainingMs = 0;
+    }
+
+    private void setAutoPageSeconds(int seconds) {
+        autoPageSeconds = seconds;
+        saveSettings();
+        scheduleAutoTurn();
+        toast(seconds > 0
+                ? "自動翻頁：每 " + seconds + " 秒翻一頁"
+                        + (inReader ? "" : "（開始閱讀後生效）")
+                : "已關閉自動翻頁");
+    }
+
+    private void setSleepMinutes(int minutes) {
+        sleepMinutes = minutes;
+        saveSettings();
+        if (inReader) startSleepTimer();
+        toast(minutes > 0
+                ? "睡眠定時：" + minutes + " 分鐘後自動關閉軟體"
+                        + (inReader ? ""
+                                : "（開始閱讀後開始計時）")
+                : "已關閉睡眠定時");
+    }
+
     private void handleTap(float xFrac, float yFrac) {
         if (quickOverlay != null
                 && quickOverlay.getVisibility() == View.VISIBLE)
@@ -5884,6 +6308,7 @@ public class MainActivity extends Activity {
     }
 
     private void nextPage() {
+        if (!autoTurning) scheduleAutoTurn();
         statsLastActivityAt = System.currentTimeMillis();
         if (ttsSpeaking) stopTts(false);
         if (coverPageShowing) {
@@ -5911,6 +6336,7 @@ public class MainActivity extends Activity {
     }
 
     private void prevPage() {
+        scheduleAutoTurn();
         statsLastActivityAt = System.currentTimeMillis();
         if (ttsSpeaking) stopTts(false);
         if (coverPageShowing) return; // cover is the first page
@@ -5996,6 +6422,7 @@ public class MainActivity extends Activity {
      *  original and comics use their page numbers. */
     private void jumpToPage(int page) {
         if (currentBook == null) return;
+        scheduleAutoTurn();
         statsLastActivityAt = System.currentTimeMillis();
         // v1.12: tapping the progress bar / re-entering the current
         // page number is not a progress change — no stamp, no sync
@@ -6004,6 +6431,9 @@ public class MainActivity extends Activity {
             return;
         hideCoverPage();
         progressUserMoved = true;
+        // Explicit jump: exempt from the sync regression guard
+        // even when jumping backwards (v2.2 vc69).
+        currentBook.progressJumpAt = System.currentTimeMillis();
         if (isPagedImage()) {
             currentBook.pdfPage = Math.max(0,
                     Math.min(page, pagedImageTotal() - 1));
@@ -6029,6 +6459,7 @@ public class MainActivity extends Activity {
     private void exitApp() {
         if (exiting) return;
         exiting = true;
+        stopReaderTimers();
         stopTts(false);
         CrashLog.markStable(this); // deliberate exit = clean
         autoSyncHandler.removeCallbacks(autoSyncTask);
@@ -6116,6 +6547,7 @@ public class MainActivity extends Activity {
     }
 
     private void closeBookToLibrary() {
+        stopReaderTimers();
         stopTts(false);
         flushStats();
         statsHandler.removeCallbacks(statsTick);
@@ -6387,6 +6819,7 @@ public class MainActivity extends Activity {
         progressUserMoved = true;
         currentBook.offset = Math.max(0, offset);
         currentBook.updatedAt = System.currentTimeMillis();
+        currentBook.progressJumpAt = currentBook.updatedAt;
         textView.goToOffset(currentBook.offset);
         store.upsert(currentBook);
         updateFooter();
@@ -6403,6 +6836,7 @@ public class MainActivity extends Activity {
         currentBook.pdfPage = Math.max(0,
                 Math.min(target, pagedImageTotal() - 1));
         currentBook.updatedAt = System.currentTimeMillis();
+        currentBook.progressJumpAt = currentBook.updatedAt;
         pagePanX = 0f; pagePanY = 0f;
         if (isComic()) renderComicPage(); else renderPdfPage();
         store.upsert(currentBook);
@@ -6664,6 +7098,20 @@ public class MainActivity extends Activity {
         LinearLayout list = dialogList();
         list.addView(label("「" + quote + "」", 15));
         final AlertDialog[] holder = new AlertDialog[1];
+        // 查字典 (v2.2): look up the selected word; the
+        // selection stays until the dictionary dialog closes.
+        Button dictBtn = bigButton("查字典");
+        dictBtn.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            String selected = currentRawText.substring(
+                    Math.max(0, Math.min(start,
+                            currentRawText.length())),
+                    Math.max(0, Math.min(end,
+                            currentRawText.length())));
+            if (textView != null) textView.clearSelection();
+            showDictionary(selected);
+        });
+        list.addView(dictBtn);
         list.addView(label("色塊畫線", 14));
         LinearLayout colorRow = new LinearLayout(this);
         colorRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -6718,7 +7166,7 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(list);
         holder[0] = new AlertDialog.Builder(this)
-                .setTitle("畫線")
+                .setTitle("查字典／畫線")
                 .setView(scroll)
                 .setNegativeButton("取消", (d, w) -> {
                     if (textView != null) textView.clearSelection();
@@ -6744,6 +7192,179 @@ public class MainActivity extends Activity {
         toast("已畫線（" + Annotations.styleLabel(color, style)
                 + "），同步中…");
         runSync(null);
+    }
+
+    // ---------- dictionary (v2.2) ----------
+
+    private File dictPackDir() {
+        // No-backup dir: the pack is large and re-downloadable,
+        // it must not eat the system auto-backup quota.
+        return new File(getNoBackupFilesDir(), "dictionary");
+    }
+
+    private String dictStatusText() {
+        if (dictDownloading)
+            return "離線字典包下載中：" + dictDownloadStage;
+        if (Dictionary.isPackReady(dictPackDir()))
+            return "離線字典包已下載（"
+                    + Dictionary.packInfo(dictPackDir()) + "）";
+        return "離線字典包尚未下載";
+    }
+
+    /** Look up the selected text. Online sends only the
+     *  selected word; offline needs the downloaded pack. */
+    private void showDictionary(String selectedRaw) {
+        String selected = selectedRaw == null ? ""
+                : selectedRaw;
+        // Look up what the reader sees: with 簡轉繁 on, the
+        // selected simplified text is converted first so the
+        // traditional-Chinese dictionary can match it.
+        if (s2tEnabled) {
+            try {
+                selected = s2t().convert(selected);
+            } catch (Exception ignored) {}
+        }
+        final String term = Dictionary.cleanSelection(selected);
+        if (term.isEmpty()) {
+            toast("請先選一個詞再查字典");
+            return;
+        }
+        boolean english = Dictionary.isEnglishTerm(term);
+        if ((!english && term.length() > 16)
+                || (english && term.length() > 48)) {
+            toast("選的文字太長，請選短一點的詞再查字典");
+            return;
+        }
+        if (dictMode == 1
+                && !Dictionary.isPackReady(dictPackDir())) {
+            promptDictDownload(() -> showDictionary(term));
+            return;
+        }
+        TextView body = label("查詢「" + term + "」中…", 16);
+        body.setPadding(dp(18), dp(12), dp(18), dp(12));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.WHITE);
+        scroll.addView(body);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("查字典")
+                .setView(scroll)
+                .setPositiveButton("關閉", null)
+                .create();
+        java.util.concurrent.atomic.AtomicBoolean cancelled =
+                new java.util.concurrent.atomic
+                        .AtomicBoolean(false);
+        dialog.setOnDismissListener(
+                d -> cancelled.set(true));
+        dialog.show();
+        new Thread(() -> {
+            String text;
+            String title = term;
+            try {
+                Dictionary.Result r = dictMode == 1
+                        ? Dictionary.offlineLookup(
+                                dictPackDir(), term)
+                        : Dictionary.onlineLookup(term,
+                                cancelled);
+                if (r == null) {
+                    text = "離線字典包裡查無「" + term + "」。";
+                } else {
+                    title = r.title;
+                    String entryBody = r.body;
+                    // ECDICT glosses are simplified Chinese;
+                    // show them in traditional (Kang).
+                    if (dictMode == 1 && english) {
+                        try {
+                            entryBody = s2t().convert(entryBody);
+                        } catch (Exception ignored) {}
+                    }
+                    text = (r.foundTerm.equals(term) ? ""
+                            : "查無「" + term + "」，顯示「"
+                                    + r.foundTerm + "」：\n\n")
+                            + entryBody
+                            + "\n\n" + r.source;
+                }
+            } catch (Dictionary.NotFound e) {
+                text = "查無「" + term + "」。"
+                        + (english
+                                ? "Wiktionary 沒有這個英文詞條。"
+                                : "萌典沒有這個詞條，"
+                                        + "可以選短一點再試。");
+            } catch (Exception e) {
+                text = dictMode == 1
+                        ? "離線查字典失敗：" + e.getMessage()
+                        : "線上查字典失敗，請確認網路後再試。\n"
+                                + "（" + e.getMessage() + "）";
+            }
+            final String shownText = text;
+            final String shownTitle = title;
+            runOnUiThread(() -> {
+                if (!dialog.isShowing()) return;
+                dialog.setTitle(shownTitle);
+                body.setText(shownText);
+                body.setTextIsSelectable(true);
+            });
+        }).start();
+    }
+
+    /** Ask before the one-time offline pack download, then
+     *  run {@code after} when it is ready. */
+    private void promptDictDownload(Runnable after) {
+        if (dictDownloading) {
+            toast("離線字典包下載中：" + dictDownloadStage);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("下載離線字典包？")
+                .setMessage("離線字典包包含中文辭典"
+                        + "＋英漢辭典（含英翻中），下載量約數十至"
+                        + "近百 MB，整理後佔用更多，建議在 "
+                        + "Wi-Fi 下下載。下載完成後查字典不連網。"
+                        + "\n\n也可以改用線上查，不必下載。")
+                .setPositiveButton("下載字典包",
+                        (d, w) -> startDictDownload(after))
+                .setNegativeButton("改用線上查", (d, w) -> {
+                    dictMode = 0;
+                    saveSettings();
+                    if (after != null) after.run();
+                })
+                .setNeutralButton("取消", null)
+                .show();
+    }
+
+    private void startDictDownload(Runnable after) {
+        if (dictDownloading) return;
+        dictDownloading = true;
+        dictDownloadStage = "準備中";
+        toast("開始下載離線字典包，完成後會通知");
+        new Thread(() -> {
+            String error = null;
+            try {
+                Dictionary.downloadPack(dictPackDir(),
+                        (stage, percent) -> {
+                            dictDownloadStage = stage
+                                    + (percent >= 0
+                                            ? " " + percent + "%"
+                                            : "");
+                        });
+            } catch (Exception e) {
+                error = e.getMessage();
+            }
+            dictDownloading = false;
+            dictDownloadStage = "";
+            final String err = error;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                if (err != null) {
+                    toast("離線字典包下載失敗：" + err);
+                    return;
+                }
+                toast("離線字典包下載完成（"
+                        + Dictionary.packInfo(dictPackDir())
+                        + "）");
+                if (!inReader) refreshLibraryOrSettings();
+                if (after != null) after.run();
+            });
+        }).start();
     }
 
     // ---------- reader extras: search / next episode / TTS / notes ----------
@@ -8133,6 +8754,36 @@ public class MainActivity extends Activity {
             });
             header.addView(row(headerSearch, headerTts,
                     headerExport));
+            // Mark the open book 收藏 / 已讀完 (v2.2) without
+            // going back to the shelf.
+            if (currentBook != null) {
+                Button headerFav = headerButton("");
+                Button headerFin = headerButton("");
+                Runnable refreshHeaderMarks = () -> {
+                    styleOptionButton(headerFav,
+                            currentBook.favorite, "★收藏");
+                    styleOptionButton(headerFin,
+                            currentBook.finished, "已讀完");
+                };
+                refreshHeaderMarks.run();
+                headerFav.setOnClickListener(v -> {
+                    List<BookStore.Book> one =
+                            new ArrayList<>();
+                    one.add(currentBook);
+                    setBookMarks(one, null,
+                            !currentBook.favorite);
+                    refreshHeaderMarks.run();
+                });
+                headerFin.setOnClickListener(v -> {
+                    List<BookStore.Book> one =
+                            new ArrayList<>();
+                    one.add(currentBook);
+                    setBookMarks(one,
+                            !currentBook.finished, null);
+                    refreshHeaderMarks.run();
+                });
+                header.addView(row(headerFav, headerFin));
+            }
         }
         // Manual-sync progress in the sticky header too: pressing the
         // header 同步 button shows feedback without scrolling to the
@@ -8364,10 +9015,13 @@ public class MainActivity extends Activity {
         }
 
         root.addView(label("邊界距離（上／左右設 0 時距邊仍留一點距離，"
-                + "避免貼邊與懸浮按鈕重疊；下設 0 貼齊進度條上方）", 15));
+                + "避免貼邊與懸浮按鈕重疊；下設 0 貼齊進度條上方。"
+                + "點兩下邊界名稱可直接輸入數值）", 15));
         // Margins two per row to save space (Kang): top/bottom on one
         // row, left/right on the next, each column half width.
         String[] marginNames = {"上邊界", "下邊界", "左邊界", "右邊界"};
+        final SeekBar[] marginBars = new SeekBar[4];
+        settingsMarginBars = marginBars;
         int[] marginVals = {marginTopDp, marginBottomDp,
                 marginLeftDp, marginRightDp};
         for (int pair = 0; pair < 2; pair++) {
@@ -8394,13 +9048,38 @@ public class MainActivity extends Activity {
                             + "dp）");
                 };
                 refreshMargin.run();
+                // v2.2: double-tap the margin name to type the
+                // value directly (slider steps are hard to hit
+                // precisely on small screens); slider and label
+                // update together. Single tap does nothing.
+                mLabel.setPadding(0, dp(8), 0, dp(8));
+                final long[] lastMarginTapAt = {0};
+                mLabel.setOnTouchListener((v, ev) -> {
+                    if (ev.getAction() == MotionEvent.ACTION_UP) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastMarginTapAt[0] < 400) {
+                            lastMarginTapAt[0] = 0;
+                            showMarginInputDialog(which,
+                                    marginNames[which],
+                                    refreshMargin);
+                        } else {
+                            lastMarginTapAt[0] = now;
+                        }
+                    }
+                    return true;
+                });
                 cell.addView(mLabel);
                 SeekBar mBar = new SeekBar(this);
+                marginBars[which] = mBar;
                 mBar.setPadding(dp(2), dp(4), dp(2), dp(4));
                 mBar.setMax(ReaderLayout.MARGIN_MAX_DP / 2); // 0..128dp, 2dp steps
                 mBar.setProgress(marginVals[which] / 2);
                 mBar.setOnSeekBarChangeListener(new SimpleSeek() {
                     @Override public void onProgressChanged(SeekBar sb, int prog, boolean fromUser) {
+                        // Programmatic setProgress (typed value,
+                        // v2.2) must not round an odd typed dp
+                        // back to the slider's 2dp step.
+                        if (!fromUser) return;
                         int v = ReaderLayout.clampMarginDp(prog * 2);
                         if (which == 0) marginTopDp = v;
                         else if (which == 1) marginBottomDp = v;
@@ -8942,6 +9621,183 @@ public class MainActivity extends Activity {
             root.addView(label("放在同一個資料夾的書會合併成一個"
                     + "系列，點進去看各本；只有一本的照原樣顯示。"
                     + "漫畫櫃不受影響。", 14));
+        }
+
+        // Still section 3: dictionary (v2.2). The intro text
+        // is Kang's approved wording, verbatim.
+        {
+            addSubHeader(root, "查字典");
+            root.addView(label("查字典：長按選字查釋義", 15));
+            final Button dictOnlineBtn = bigButton("");
+            final Button dictOfflineBtn = bigButton("");
+            dictOnlineBtn.setTextSize(14);
+            dictOfflineBtn.setTextSize(14);
+            dictOnlineBtn.setMinHeight(dp(48));
+            dictOfflineBtn.setMinHeight(dp(48));
+            final TextView dictStatus =
+                    label(dictStatusText(), 14);
+            Runnable refreshDict = () -> {
+                styleOptionButton(dictOnlineBtn, dictMode == 0,
+                        "線上查（中文萌典、英文 Wiktionary "
+                        + "英文釋義，只送選的詞）");
+                styleOptionButton(dictOfflineBtn, dictMode == 1,
+                        "離線查（下載字典包，含英翻中，不連網）");
+                dictStatus.setText(dictStatusText());
+            };
+            refreshDict.run();
+            dictOnlineBtn.setOnClickListener(v -> {
+                dictMode = 0;
+                saveSettings();
+                refreshDict.run();
+            });
+            dictOfflineBtn.setOnClickListener(v -> {
+                dictMode = 1;
+                saveSettings();
+                refreshDict.run();
+                if (!Dictionary.isPackReady(dictPackDir())
+                        && !dictDownloading)
+                    promptDictDownload(refreshDict);
+            });
+            root.addView(dictOnlineBtn, new LinearLayout
+                    .LayoutParams(LinearLayout.LayoutParams
+                            .MATCH_PARENT,
+                            LinearLayout.LayoutParams
+                                    .WRAP_CONTENT));
+            root.addView(dictOfflineBtn, new LinearLayout
+                    .LayoutParams(LinearLayout.LayoutParams
+                            .MATCH_PARENT,
+                            LinearLayout.LayoutParams
+                                    .WRAP_CONTENT));
+            root.addView(dictStatus);
+            Button dictDownloadBtn = bigButton(
+                    "下載／重新下載離線字典包");
+            dictDownloadBtn.setTextSize(14);
+            dictDownloadBtn.setOnClickListener(v -> {
+                if (dictDownloading) {
+                    toast("離線字典包下載中："
+                            + dictDownloadStage);
+                    refreshDict.run();
+                    return;
+                }
+                promptDictDownload(refreshDict);
+            });
+            Button dictDeleteBtn = bigButton("刪除離線字典包");
+            dictDeleteBtn.setTextSize(14);
+            dictDeleteBtn.setOnClickListener(v -> {
+                if (dictDownloading) {
+                    toast("下載中，無法刪除");
+                    return;
+                }
+                if (!Dictionary.isPackReady(dictPackDir())) {
+                    toast("離線字典包尚未下載");
+                    return;
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle("刪除離線字典包？")
+                        .setMessage("刪除後離線查需要重新下載；"
+                                + "線上查不受影響。")
+                        .setPositiveButton("刪除", (d, w) -> {
+                            toast("刪除離線字典包中…");
+                            new Thread(() -> {
+                                Dictionary.deletePack(
+                                        dictPackDir());
+                                runOnUiThread(() -> {
+                                    if (isFinishing())
+                                        return;
+                                    toast("已刪除離線字典包");
+                                    refreshDict.run();
+                                });
+                            }).start();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+            root.addView(row(dictDownloadBtn, dictDeleteBtn));
+            root.addView(label("閱讀時長按文字拖選，按「查字典」。"
+                    + "線上查只把選的詞送到萌典／Wiktionary"
+                    + "（查不到時試較短前綴或英文變化形），"
+                    + "不送書名、進度或裝置資訊。離線字典包"
+                    + "只在你選擇下載時才下載，不含在軟體裡；"
+                    + "中文來源為教育部《重編國語辭典修訂本》"
+                    + "（CC BY-ND 3.0 TW），英漢來源為 ECDICT"
+                    + "（MIT）。", 14));
+        }
+
+        // Still section 3: auto page turn + sleep timer
+        // (v2.2). Choices are option buttons; auto-turn only
+        // runs while reading, sleep counts from opening a book.
+        {
+            addSubHeader(root, "自動翻頁與睡眠定時");
+            root.addView(label("自動翻頁（閱讀時每隔幾秒翻一頁；"
+                    + "手動翻頁會重新計時，開設定或朗讀時暫停，"
+                    + "到最後一頁自動停止）", 15));
+            final int[] autoChoices =
+                    {0, 5, 10, 15, 20, 30, 45, 60};
+            final Button[] autoBtns =
+                    new Button[autoChoices.length];
+            Runnable refreshAuto = () -> {
+                for (int i = 0; i < autoChoices.length; i++)
+                    styleOptionButton(autoBtns[i],
+                            autoPageSeconds == autoChoices[i],
+                            autoChoices[i] == 0 ? "關閉"
+                                    : autoChoices[i] + " 秒");
+            };
+            for (int i = 0; i < autoChoices.length; i++) {
+                final int secs = autoChoices[i];
+                Button b = bigButton("");
+                b.setTextSize(14);
+                b.setMinHeight(dp(44));
+                fitSingleLine(b, 14);
+                b.setOnClickListener(v -> {
+                    setAutoPageSeconds(secs);
+                    refreshAuto.run();
+                });
+                autoBtns[i] = b;
+            }
+            refreshAuto.run();
+            root.addView(row(autoBtns[0], autoBtns[1],
+                    autoBtns[2], autoBtns[3]));
+            root.addView(row(autoBtns[4], autoBtns[5],
+                    autoBtns[6], autoBtns[7]));
+            root.addView(label("睡眠定時（開始閱讀後計時，時間到"
+                    + "自動關閉軟體，進度會先保存）", 15));
+            final int[] sleepChoices =
+                    {0, 15, 30, 45, 60, 90, 120};
+            final Button[] sleepBtns =
+                    new Button[sleepChoices.length];
+            Runnable refreshSleep = () -> {
+                for (int i = 0; i < sleepChoices.length; i++)
+                    styleOptionButton(sleepBtns[i],
+                            sleepMinutes == sleepChoices[i],
+                            sleepChoices[i] == 0 ? "關閉"
+                                    : sleepChoices[i] + " 分");
+            };
+            for (int i = 0; i < sleepChoices.length; i++) {
+                final int mins = sleepChoices[i];
+                Button b = bigButton("");
+                b.setTextSize(14);
+                b.setMinHeight(dp(44));
+                fitSingleLine(b, 14);
+                b.setOnClickListener(v -> {
+                    setSleepMinutes(mins);
+                    refreshSleep.run();
+                });
+                sleepBtns[i] = b;
+            }
+            refreshSleep.run();
+            root.addView(row(sleepBtns[0], sleepBtns[1],
+                    sleepBtns[2], sleepBtns[3]));
+            // Second row padded to the same 4-column geometry.
+            LinearLayout sleepRow2 = new LinearLayout(this);
+            sleepRow2.setOrientation(LinearLayout.HORIZONTAL);
+            for (int i = 4; i < sleepChoices.length; i++)
+                sleepRow2.addView(sleepBtns[i],
+                        new LinearLayout.LayoutParams(0,
+                                LinearLayout.LayoutParams
+                                        .WRAP_CONTENT, 1f));
+            sleepRow2.addView(new View(this),
+                    new LinearLayout.LayoutParams(0, 1, 1f));
+            root.addView(sleepRow2);
         }
 
         // Section 4: local directories (v1.8 original library vs local

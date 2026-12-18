@@ -1574,6 +1574,11 @@ public class SyncManager {
                     book.shelf = b.shelf;
                     book.shelfUpdatedAt = b.shelfUpdatedAt;
                 }
+                if (b.marksUpdatedAt > book.marksUpdatedAt) {
+                    book.finished = b.finished;
+                    book.favorite = b.favorite;
+                    book.marksUpdatedAt = b.marksUpdatedAt;
+                }
                 if (b.addedAt > 0 && (book.addedAt == 0
                         || b.addedAt < book.addedAt))
                     book.addedAt = b.addedAt;
@@ -3939,6 +3944,26 @@ public class SyncManager {
                     if (!represented) localLibrary.add(kept);
                 }
             }
+            // Marks changed while this sync was running live
+            // only in the on-disk list; merge the newest ones
+            // in so this write-back cannot erase them (the
+            // queued follow-up sync then pushes them).
+            for (BookStore.Book fresh : store.load()) {
+                if (fresh.marksUpdatedAt <= 0) continue;
+                for (BookStore.Book m : localLibrary) {
+                    if (fresh.marksUpdatedAt
+                            > m.marksUpdatedAt
+                            && SyncCore.sameBook(
+                                    fresh.toRecord(),
+                                    m.toRecord())) {
+                        m.finished = fresh.finished;
+                        m.favorite = fresh.favorite;
+                        m.marksUpdatedAt =
+                                fresh.marksUpdatedAt;
+                        break;
+                    }
+                }
+            }
             store.save(localLibrary);
             store.saveTombstones(mergedTombstones);
             store.saveAnnotations(mergedAnnotations);
@@ -4209,7 +4234,7 @@ public class SyncManager {
                 sb.append("；進度已更新：")
                   .append(String.join("、", result.progressUpdatedTitles));
             if (!result.progressNotApplied.isEmpty())
-                sb.append("；雲端進度未套用：")
+                sb.append("；進度衝突未套用：")
                   .append(String.join("、", result.progressNotApplied));
             if (!result.skippedTitles.isEmpty())
                 sb.append("；略過：")

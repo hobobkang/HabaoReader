@@ -46,6 +46,13 @@ public final class SyncCore {
         public int pdfDirection = 0;
         public int pdfDetected = 0;
         public long updatedAt = 0;
+        /** When the user explicitly jumped (progress bar / jump-to-
+         *  page / TOC / bookmark) to this position. A deliberate
+         *  jump back is exempt from the large-regression guard in
+         *  progressWinner; ordinary page turns on a stale device
+         *  are not. Synced in the progress JSON; old versions
+         *  ignore it (their records simply have no exemption). */
+        public long progressJumpAt = 0;
         public String cloudFile = ""; // file name inside the cloud books folder
         /** Manual bookshelf override: "" = automatic by format,
          *  "book" / "comic" = user reclassified (long-press).
@@ -54,6 +61,16 @@ public final class SyncCore {
          *  manual move wins), independent of reading progress. */
         public String shelf = "";
         public long shelfUpdatedAt = 0;
+        /** Reader marks (v2.2): 主動標記已讀完 / 收藏.
+         *  Synced in the progress JSON like the manual shelf;
+         *  old versions ignore the fields. Conflicts resolve
+         *  by marksUpdatedAt (newest marking wins, both flags
+         *  together), independent of reading progress — marking
+         *  a book finished must not move its progress, and a
+         *  progress merge must not un-mark it. */
+        public boolean finished = false;
+        public boolean favorite = false;
+        public long marksUpdatedAt = 0;
         /** Parent folder name at scan/import time; episode-only
          *  comic titles (第18卷) group under this series name.
          *  Synced in the progress JSON (old versions ignore it),
@@ -87,8 +104,11 @@ public final class SyncCore {
             r.offset = offset; r.pdfPage = pdfPage; r.pdfTotal = pdfTotal;
             r.textLen = textLen; r.pdfReflow = pdfReflow;
             r.pdfDirection = pdfDirection; r.pdfDetected = pdfDetected;
-            r.updatedAt = updatedAt; r.cloudFile = cloudFile;
+            r.updatedAt = updatedAt; r.progressJumpAt = progressJumpAt;
+            r.cloudFile = cloudFile;
             r.shelf = shelf; r.shelfUpdatedAt = shelfUpdatedAt;
+            r.finished = finished; r.favorite = favorite;
+            r.marksUpdatedAt = marksUpdatedAt;
             r.sourceFolder = sourceFolder;
             r.comicFolder = comicFolder;
             r.hasLocalFile = hasLocalFile; r.localUnreadable = localUnreadable;
@@ -748,6 +768,8 @@ public final class SyncCore {
             fpField(sb, r.pdfDetected); fpField(sb, r.updatedAt);
             fpField(sb, r.cloudFile); fpField(sb, r.shelf);
             fpField(sb, r.shelfUpdatedAt);
+            fpField(sb, r.finished); fpField(sb, r.favorite);
+            fpField(sb, r.marksUpdatedAt);
             fpField(sb, r.sourceFolder);
             fpField(sb, r.comicFolder);
             lines.add(sb.toString());
@@ -1491,6 +1513,13 @@ public final class SyncCore {
         return r.offset > 0 || r.pdfPage > 0;
     }
 
+    /** Fraction is only comparable when a denominator is known;
+     *  progressFraction's 0.5 fallback for denominator-less
+     *  records must not trigger the regression guard. */
+    private static boolean hasDenominator(Record r) {
+        return r.textLen > 0 || r.pdfTotal > 0;
+    }
+
     /**
      * Pick the record whose progress wins inside one book component.
      * Newest updatedAt wins, EXCEPT that a zero-progress record never
@@ -1527,6 +1556,37 @@ public final class SyncCore {
                     bestSubstantial = r;
             }
             if (bestSubstantial != null) return bestSubstantial;
+        }
+        // Large-regression guard (v2.2 vc69): newest-wins let a
+        // stale device that flipped a few pages at an old position
+        // (6%, newer timestamp) overwrite another device's real
+        // progress (33%, older timestamp) — Kang 2026-12-18,
+        // device D vs C. A newest record more than 10 percentage
+        // points behind another copy is treated as a conflict:
+        // keep the higher progress instead of silently applying
+        // the regression. Deliberate jump-back stays possible:
+        // an explicit jump stamps progressJumpAt after the other
+        // copy's updatedAt and is exempt. Reading backwards page
+        // by page past the threshold is blocked the same way;
+        // the sync result says so and names jump-to-page as the
+        // way to confirm the lower position.
+        if (best != null && hasDenominator(best)) {
+            Record highest = null;
+            for (Record r : group) {
+                if (!hasDenominator(r)) continue;
+                if (highest == null
+                        || progressFraction(r)
+                                > progressFraction(highest)
+                        || (progressFraction(r)
+                                == progressFraction(highest)
+                            && r.updatedAt > highest.updatedAt))
+                    highest = r;
+            }
+            if (highest != null && highest != best
+                    && progressFraction(highest)
+                            - progressFraction(best) > 0.10
+                    && best.progressJumpAt <= highest.updatedAt)
+                return highest;
         }
         if (best != null && !hasProgress(best)) {
             Record bestNonZero = null;
@@ -1576,6 +1636,21 @@ public final class SyncCore {
                     && r.shelfUpdatedAt == m.shelfUpdatedAt))) {
                 m.shelf = r.shelf;
                 m.shelfUpdatedAt = r.shelfUpdatedAt;
+            }
+            // Reader marks: newest marking wins both flags,
+            // like the manual shelf. A copy that never marked
+            // (marksUpdatedAt 0, old version) never clears a
+            // mark; at equal timestamps flags union, so two
+            // devices marking different flags in the same
+            // millisecond keep both.
+            if (r.marksUpdatedAt > m.marksUpdatedAt) {
+                m.finished = r.finished;
+                m.favorite = r.favorite;
+                m.marksUpdatedAt = r.marksUpdatedAt;
+            } else if (r.marksUpdatedAt == m.marksUpdatedAt
+                    && r.marksUpdatedAt > 0) {
+                m.finished |= r.finished;
+                m.favorite |= r.favorite;
             }
             // Source folder: any copy that knows it fills the
             // gap (old-version records without it never clear
@@ -1917,8 +1992,19 @@ public final class SyncCore {
                     && (remoteWinner.offset != winner.offset
                     || remoteWinner.pdfPage != winner.pdfPage))
                 plan.progressNotApplied.add(merged.title
-                        + "（雲端進度時間較新但接近零進度，"
-                        + "保留本機較完整的進度）");
+                        + "（進度衝突：雲端 " + pctText(remoteWinner)
+                        + " 時間較新，但比本機 " + pctText(localWinner)
+                        + " 倒退太多，未套用，保留較高的進度；"
+                        + "若是故意往回讀，請用跳頁跳到該位置再同步）");
+            if (winnerIsRemote && localWinner != null
+                    && localWinner.updatedAt > remoteWinner.updatedAt
+                    && (localWinner.offset != winner.offset
+                    || localWinner.pdfPage != winner.pdfPage))
+                plan.progressNotApplied.add(merged.title
+                        + "（進度衝突：本機 " + pctText(localWinner)
+                        + " 時間較新，但比雲端 " + pctText(remoteWinner)
+                        + " 倒退太多，未套用，保留較高的進度；"
+                        + "若是故意往回讀，請用跳頁跳到該位置再同步）");
             // v1.12 decision log: only where the two sides actually
             // disagree, so the settings diagnostics stay readable.
             if (localWinner != null && remoteWinner != null
@@ -1929,7 +2015,7 @@ public final class SyncCore {
                 if (winnerIsRemote)
                     verdict = "套用雲端";
                 else if (remoteWinner.updatedAt > localWinner.updatedAt)
-                    verdict = "保留本機（雲端較新但接近零進度）";
+                    verdict = "保留本機（雲端較新但進度倒退太多，衝突未套用）";
                 else if (remoteWinner.updatedAt == localWinner.updatedAt)
                     verdict = "保留本機（時間相同）";
                 else

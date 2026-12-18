@@ -567,6 +567,7 @@ public class SyncCoreTest {
                 "v1.12 setup: B at 71% like A");
         a3book = a3.find(a3book.hash);
         a3book.offset = 3600; a3book.updatedAt = 20000; // A adjusts
+        a3book.progressJumpAt = 20000; // via explicit jump (vc69)
         sync(a3, cloud3);
         SyncCore.Plan b3plan = sync(b3, cloud3);
         check(b3.find(a3book.hash).offset == 3600,
@@ -583,6 +584,54 @@ public class SyncCoreTest {
         check(b3.find(a3book.hash).offset == 3600
                 && b3again.progressUpdated == 0,
                 "v1.12 re-sync stable at 36%");
+
+        // --- v2.2 vc69: stale device regression must not win.
+        // Kang 2026-12-18: device C at 33% (older), device D
+        // flipped pages at a stale position to 6% (newer). The
+        // 6% must not overwrite 33%, and the sync result must
+        // name the conflict. Explicit jump back still applies
+        // (v1.12 case above); a small regression (<=10 points)
+        // still follows newest-wins.
+        Device cDev = new Device(Files.createDirectories(tmp.resolve("cDev")));
+        Device dDev = new Device(Files.createDirectories(tmp.resolve("dDev")));
+        Cloud cloud69 = new Cloud(tmp.resolve("cloud69"));
+        byte[] cb69 = "倒退測試".repeat(100).getBytes("UTF-8");
+        SyncCore.Record cBook = cDev.addBook("管理", "epub", cb69, 1000);
+        cBook.offset = 3300; cBook.textLen = 10000;
+        cBook.updatedAt = 10000; // C: 33% at 10:10
+        sync(cDev, cloud69);
+        sync(dDev, cloud69);
+        check(dDev.find(cBook.hash).offset == 3300,
+                "vc69 setup: D synced to 33%");
+        // D's stale copy: simulate D never saw 33% by rewinding
+        // its record, then flipping pages to 6% with a newer
+        // timestamp and no jump stamp.
+        SyncCore.Record dBook = dDev.find(cBook.hash);
+        dBook.offset = 600; dBook.updatedAt = 20000;
+        dBook.progressJumpAt = 0;
+        SyncCore.Plan dPlan = sync(dDev, cloud69);
+        check(dDev.find(cBook.hash).offset == 3300,
+                "vc69 D stale 6% not applied, kept cloud 33%: "
+                + dDev.find(cBook.hash).offset);
+        check(dPlan.progressNotApplied.size() == 1
+                && dPlan.progressNotApplied.get(0).contains("進度衝突")
+                && dPlan.progressNotApplied.get(0).contains("6%")
+                && dPlan.progressNotApplied.get(0).contains("33%"),
+                "vc69 conflict named in sync result: "
+                + dPlan.progressNotApplied);
+        // C syncing after D must also stay at 33% (D's 6% in the
+        // cloud file must not drag C down).
+        sync(cDev, cloud69);
+        check(cDev.find(cBook.hash).offset == 3300,
+                "vc69 C stays 33% after D polluted cloud");
+        // Small regression (33% -> 25%, 8 points) via ordinary
+        // page turns still follows newest-wins.
+        SyncCore.Record dBook2 = dDev.find(cBook.hash);
+        dBook2.offset = 2500; dBook2.updatedAt = 30000;
+        dBook2.progressJumpAt = 0;
+        sync(dDev, cloud69);
+        check(dDev.find(cBook.hash).offset == 2500,
+                "vc69 small regression 25% applies (newest wins)");
 
         // --- v1.12: PDF original 72% must not look like reflow 38%
         // to the merge (mode-aware progressFraction + field sync).
@@ -671,6 +720,7 @@ public class SyncCoreTest {
         legacyRec.textLen = 10000; legacyRec.updatedAt = 10000;
         SyncCore.Record aFileRec = legacyRec.copy();
         aFileRec.offset = 3600; aFileRec.updatedAt = 20000;
+        aFileRec.progressJumpAt = 20000; // explicit jump (vc69)
         SyncCore.Record bLocal = legacyRec.copy();
         SyncCore.Plan merged13 = SyncCore.plan(
                 Arrays.asList(bLocal),

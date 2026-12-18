@@ -23,12 +23,16 @@ public class SyncStatusTextTest {
         check(s.contains("上傳 0、下載 0、進度更新 3 本"), "transfers");
         check(!s.contains("SAF") && !s.contains("docId") && !s.contains("合併決策"),
                 "no diagnostics in summary");
-        check(s.split("\n").length <= 3, "summary stays short");
+        check(s.contains("雲端可能還沒更新完，若進度不對，稍後再同步一次"),
+                "cloud delay hint in summary: " + s);
+        check(s.split("\n").length <= 4, "summary stays short");
 
         String fb = SyncStatusText.feedbackSummary(
                 "同步完成 ✓ 13:58:14（" + full + "）");
         check(fb.startsWith("同步完成 ✓ 13:58:14"), "feedback time: " + fb);
-        check(!fb.contains("SAF") && fb.split("\n").length <= 3,
+        check(fb.contains("雲端可能還沒更新完，若進度不對，稍後再同步一次"),
+                "cloud delay hint in feedback: " + fb);
+        check(!fb.contains("SAF") && fb.split("\n").length <= 4,
                 "feedback compact");
 
         String fail = SyncStatusText.summary(
@@ -36,6 +40,8 @@ public class SyncStatusTextTest {
                 + "應下載 0 本、實際下載 0 本）", "Haboo-1", "12/13 14:00");
         check(fail.contains("同步失敗") && fail.contains("原因：無法寫入同步檔案"),
                 "failure reason: " + fail);
+        check(!fail.contains("雲端可能還沒更新完"),
+                "no cloud delay hint on failure: " + fail);
         check(fail.contains("雲端 15 本／本機 15 本"), "failure counts");
 
         String inc = SyncStatusText.summary(
@@ -44,6 +50,8 @@ public class SyncStatusTextTest {
                 + "略過：《怪畫謎案》（上傳後雲端清單未確認）", "Haboo-1", null);
         check(inc.contains("同步未完全成功") && inc.contains("上傳 13"),
                 "incomplete: " + inc);
+        check(!inc.contains("雲端可能還沒更新完"),
+                "no cloud delay hint on incomplete: " + inc);
 
         check(SyncStatusText.feedbackSummary("同步中…（寫回雲端…）")
                 .equals("同步中…（寫回雲端…）"), "stage passthrough");

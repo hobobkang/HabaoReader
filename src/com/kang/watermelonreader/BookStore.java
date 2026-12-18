@@ -33,6 +33,9 @@ public class BookStore {
         public int pdfDirection = 0;   // 0 auto, 1 vertical, 2 horizontal (original layout)
         public int pdfDetected = 0;    // 0 unknown, 1 vertical, 2 horizontal
         public long updatedAt = 0;
+        // Explicit jump-to-position time (v2.2 vc69); exempts a
+        // deliberate jump back from the sync regression guard.
+        public long progressJumpAt = 0;
         // v1.6 cross-device identity: id becomes the content SHA-256 once
         // computed; the pre-v1.6 title+size id is kept in legacyId so old
         // local/cloud progress still matches (see SyncCore).
@@ -43,6 +46,12 @@ public class BookStore {
         // + when it was set; synced via the progress JSON.
         public String shelf = "";
         public long shelfUpdatedAt = 0;
+        // Reader marks (v2.2): 已讀完 / 收藏, synced via the
+        // progress JSON (SyncCore.Record); marksUpdatedAt is
+        // when the user last changed either flag.
+        public boolean finished = false;
+        public boolean favorite = false;
+        public long marksUpdatedAt = 0;
         // Parent folder name where the file was found when
         // scanned/imported ("" if unknown). Episode-only comic
         // titles (第18卷) take their series name from this;
@@ -78,11 +87,15 @@ public class BookStore {
             o.put("offset", offset); o.put("pdfPage", pdfPage);
             o.put("pdfTotal", pdfTotal); o.put("textLen", textLen);
             o.put("pdfReflow", pdfReflow); o.put("updatedAt", updatedAt);
+            o.put("progressJumpAt", progressJumpAt);
             o.put("pdfDirection", pdfDirection); o.put("pdfDetected", pdfDetected);
             o.put("hash", hash); o.put("legacyId", legacyId);
             o.put("cloudFile", cloudFile);
             o.put("shelf", shelf);
             o.put("shelfUpdatedAt", shelfUpdatedAt);
+            o.put("finished", finished);
+            o.put("favorite", favorite);
+            o.put("marksUpdatedAt", marksUpdatedAt);
             o.put("sourceFolder", sourceFolder);
             o.put("comicFolder", comicFolder);
             o.put("addedAt", addedAt);
@@ -98,11 +111,15 @@ public class BookStore {
             b.pdfPage = o.optInt("pdfPage"); b.pdfTotal = o.optInt("pdfTotal");
             b.textLen = o.optInt("textLen"); b.pdfReflow = o.optBoolean("pdfReflow");
             b.updatedAt = o.optLong("updatedAt");
+            b.progressJumpAt = o.optLong("progressJumpAt");
             b.pdfDirection = o.optInt("pdfDirection"); b.pdfDetected = o.optInt("pdfDetected");
             b.hash = o.optString("hash"); b.legacyId = o.optString("legacyId");
             b.cloudFile = o.optString("cloudFile");
             b.shelf = o.optString("shelf");
             b.shelfUpdatedAt = o.optLong("shelfUpdatedAt");
+            b.finished = o.optBoolean("finished");
+            b.favorite = o.optBoolean("favorite");
+            b.marksUpdatedAt = o.optLong("marksUpdatedAt");
             b.sourceFolder = o.optString("sourceFolder");
             b.comicFolder = o.optBoolean("comicFolder");
             b.addedAt = o.optLong("addedAt");
@@ -117,8 +134,11 @@ public class BookStore {
             r.offset = offset; r.pdfPage = pdfPage; r.pdfTotal = pdfTotal;
             r.textLen = textLen; r.pdfReflow = pdfReflow;
             r.pdfDirection = pdfDirection; r.pdfDetected = pdfDetected;
-            r.updatedAt = updatedAt; r.cloudFile = cloudFile;
+            r.updatedAt = updatedAt; r.progressJumpAt = progressJumpAt;
+            r.cloudFile = cloudFile;
             r.shelf = shelf; r.shelfUpdatedAt = shelfUpdatedAt;
+            r.finished = finished; r.favorite = favorite;
+            r.marksUpdatedAt = marksUpdatedAt;
             r.sourceFolder = sourceFolder;
             r.comicFolder = comicFolder;
             r.hasLocalFile = uri != null && !uri.isEmpty();
@@ -132,8 +152,11 @@ public class BookStore {
             offset = r.offset; pdfPage = r.pdfPage; pdfTotal = r.pdfTotal;
             textLen = r.textLen; pdfReflow = r.pdfReflow;
             pdfDirection = r.pdfDirection; pdfDetected = r.pdfDetected;
-            updatedAt = r.updatedAt; cloudFile = r.cloudFile;
+            updatedAt = r.updatedAt; progressJumpAt = r.progressJumpAt;
+            cloudFile = r.cloudFile;
             shelf = r.shelf; shelfUpdatedAt = r.shelfUpdatedAt;
+            finished = r.finished; favorite = r.favorite;
+            marksUpdatedAt = r.marksUpdatedAt;
             sourceFolder = r.sourceFolder;
             comicFolder = r.comicFolder;
         }
@@ -583,6 +606,14 @@ public class BookStore {
                         && b.shelfUpdatedAt > book.shelfUpdatedAt) {
                     book.shelf = b.shelf;
                     book.shelfUpdatedAt = b.shelfUpdatedAt;
+                }
+                // Reader marks survive a stale-copy upsert the
+                // same way: newest marking wins, a progress
+                // save from an older snapshot never un-marks.
+                if (b.marksUpdatedAt > book.marksUpdatedAt) {
+                    book.finished = b.finished;
+                    book.favorite = b.favorite;
+                    book.marksUpdatedAt = b.marksUpdatedAt;
                 }
                 // A re-open/scan copy without folder info must
                 // not erase the recorded source folder.

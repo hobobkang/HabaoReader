@@ -18,6 +18,14 @@ import java.util.regex.Pattern;
 final class SyncStatusText {
     private SyncStatusText() {}
 
+    /** Shown after a finished sync (v2.2 vc70, Kang): the cloud
+     *  provider (Drive) can take minutes to surface another
+     *  device's progress file, so a just-finished sync may not
+     *  have seen it yet — say so instead of looking like sync
+     *  silently failed. */
+    static final String CLOUD_DELAY_HINT =
+            "雲端可能還沒更新完，若進度不對，稍後再同步一次";
+
     private static final Pattern TIME =
             Pattern.compile("(?:已同步|同步未完全成功)\\s+([0-9]{2}/[0-9]{2}\\s+[0-9]{2}:[0-9]{2})");
     private static final Pattern FEEDBACK_TIME =
@@ -36,6 +44,8 @@ final class SyncStatusText {
             Pattern.compile("進度更新\\s+([0-9]+)\\s+本");
     private static final Pattern SKIPPED =
             Pattern.compile("；略過：([^；]+)");
+    private static final Pattern CONFLICT =
+            Pattern.compile("；進度衝突未套用：([^；]+)");
 
     private static String find(Pattern p, String text) {
         if (text == null) return null;
@@ -128,6 +138,13 @@ final class SyncStatusText {
             sb.append("\n同步資料夾：").append(shownFolder);
         String counts = counts(status);
         if (!counts.isEmpty()) sb.append("\n").append(counts);
+        String conflict = find(CONFLICT, status);
+        if (conflict != null && !conflict.isEmpty())
+            sb.append("\n進度衝突未套用：").append(conflict);
+        if (!status.contains("同步已取消")
+                && !status.contains("同步失敗")
+                && !status.contains("同步未完全成功"))
+            sb.append("\n").append(CLOUD_DELAY_HINT);
         return sb.toString();
     }
 
