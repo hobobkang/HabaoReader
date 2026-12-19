@@ -712,8 +712,9 @@ public class PagedTextView extends View {
      * placement (Kang 2026-12-19: 「分寸」 brackets faced the
      * horizontal way). Display only — text and offsets unchanged.
      * Brackets/quotes/dashes rotate 90 degrees clockwise about
-     * the glyph-box centre; sentence punctuation shifts to the
-     * cell's upper-right. See VerticalPunct for the mapping.
+     * the glyph-box centre; sentence punctuation stays centred
+     * and aligned with the column (Kang 2026-12-19). See
+     * VerticalPunct for the mapping.
      */
     private void drawVerticalChar(Canvas canvas, char c,
                                   float x, float y) {
@@ -728,12 +729,6 @@ public class PagedTextView extends View {
                 canvas.restore();
                 break;
             }
-            case VerticalPunct.UPPER_RIGHT:
-                canvas.drawText(s,
-                        x + VerticalPunct.shiftXEm(c) * fontSizePx,
-                        y + VerticalPunct.shiftYEm(c) * fontSizePx,
-                        paint);
-                break;
             default:
                 canvas.drawText(s, x, y, paint);
                 break;
