@@ -695,7 +695,7 @@ public class PagedTextView extends View {
             for (int i = item.start; i < item.next && i < text.length(); i++) {
                 char c = text.charAt(i);
                 if (c != '\n' && c != ' ') {
-                    canvas.drawText(String.valueOf(c), x, y, paint);
+                    drawVerticalChar(canvas, c, x, y);
                 }
                 y += charH;
                 if (c == '\n') break;
@@ -704,6 +704,40 @@ public class PagedTextView extends View {
         }
         paint.setTextAlign(Paint.Align.LEFT);
         drawRangesVertical(canvas, layout, gridShift, topOffset, true);
+    }
+
+    /**
+     * One vertical-mode glyph at column centre {@code x} and
+     * baseline {@code y}, with traditional vertical punctuation
+     * placement (Kang 2026-12-19: 「分寸」 brackets faced the
+     * horizontal way). Display only — text and offsets unchanged.
+     * Brackets/quotes/dashes rotate 90 degrees clockwise about
+     * the glyph-box centre; sentence punctuation shifts to the
+     * cell's upper-right. See VerticalPunct for the mapping.
+     */
+    private void drawVerticalChar(Canvas canvas, char c,
+                                  float x, float y) {
+        String s = String.valueOf(c);
+        switch (VerticalPunct.placement(c)) {
+            case VerticalPunct.ROTATE: {
+                float centreY = y + ascent() + glyphBox() / 2f;
+                canvas.save();
+                canvas.translate(x, centreY);
+                canvas.rotate(90f);
+                canvas.drawText(s, 0f, y - centreY, paint);
+                canvas.restore();
+                break;
+            }
+            case VerticalPunct.UPPER_RIGHT:
+                canvas.drawText(s,
+                        x + VerticalPunct.shiftXEm(c) * fontSizePx,
+                        y + VerticalPunct.shiftYEm(c) * fontSizePx,
+                        paint);
+                break;
+            default:
+                canvas.drawText(s, x, y, paint);
+                break;
+        }
     }
 
     /** Highlight washes / underlines or selection for vertical

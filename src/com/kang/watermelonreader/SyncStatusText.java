@@ -18,13 +18,17 @@ import java.util.regex.Pattern;
 final class SyncStatusText {
     private SyncStatusText() {}
 
-    /** Shown after a finished sync (v2.2 vc70, Kang): the cloud
-     *  provider (Drive) can take minutes to surface another
-     *  device's progress file, so a just-finished sync may not
-     *  have seen it yet — say so instead of looking like sync
-     *  silently failed. */
+    /** Shown after a finished sync (v2.2 vc70, wording revised
+     *  vc71 after Kang's 2026-12-19 device test): the Drive/SAF
+     *  folder listing can stay stale and show only this device's
+     *  own progress file. Opening the folder in the Drive app
+     *  refreshes the listing; re-selecting the folder in
+     *  HabaoReader and syncing again then picks up the other
+     *  devices' progress. Plain two-step wording for general
+     *  users. */
     static final String CLOUD_DELAY_HINT =
-            "雲端可能還沒更新完，若進度不對，稍後再同步一次";
+            "進度沒跟上時：1. 開 Google Drive，點進同步資料夾重新整理 "
+            + "2. 回哈寶寶重新選擇該資料夾，再同步一次";
 
     private static final Pattern TIME =
             Pattern.compile("(?:已同步|同步未完全成功)\\s+([0-9]{2}/[0-9]{2}\\s+[0-9]{2}:[0-9]{2})");

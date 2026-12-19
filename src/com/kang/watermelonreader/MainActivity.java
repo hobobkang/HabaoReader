@@ -355,6 +355,7 @@ public class MainActivity extends Activity {
     private final List<TextView> syncStatusViews = new ArrayList<>();
     private final List<TextView> syncDetailViews = new ArrayList<>();
     private final List<Button> syncDetailButtons = new ArrayList<>();
+    private final List<Button> openSyncFolderButtons = new ArrayList<>();
     private boolean syncDetailExpanded = false;
     private final List<TextView> localDirStatusViews = new ArrayList<>();
     private final List<LinearLayout> localDirListViews = new ArrayList<>();
@@ -1579,6 +1580,7 @@ public class MainActivity extends Activity {
         syncStatusViews.clear();
         syncDetailViews.clear();
         syncDetailButtons.clear();
+        openSyncFolderButtons.clear();
         localDirStatusViews.clear();
         localDirListViews.clear();
         duplicateStatusViews.clear();
@@ -3321,6 +3323,7 @@ public class MainActivity extends Activity {
         syncStatusViews.clear();
         syncDetailViews.clear();
         syncDetailButtons.clear();
+        openSyncFolderButtons.clear();
         localDirStatusViews.clear();
         localDirListViews.clear();
         duplicateStatusViews.clear();
@@ -3757,6 +3760,63 @@ public class MainActivity extends Activity {
             String name = cloudButtonNames.get(i);
             styleOptionButton(cloudButtons.get(i), name.equals(current), name);
         }
+        for (Button b : openSyncFolderButtons) {
+            b.setText(SyncFolderOpen.buttonLabel(current));
+            b.setEnabled(tree != null);
+        }
+    }
+
+    /** Open the chosen sync folder in its own cloud app (v2.3),
+     *  so the user can pull-to-refresh a stale Drive listing
+     *  (Kang 2026-12-19) without hunting for the folder.
+     *  The folder URI goes only to that cloud's own app
+     *  (package-pinned, read-only grant); an unrecognised
+     *  provider never receives it via a generic handler. */
+    private void openSyncFolderInCloudApp() {
+        Uri tree = sync.getFolderUri();
+        if (tree == null) {
+            toast("尚未設定雲端同步，請先選擇同步資料夾");
+            return;
+        }
+        String cloud = SyncManager.cloudNameForAuthority(
+                tree.getAuthority());
+        String pkg = SyncFolderOpen.packageForCloud(cloud);
+        if (pkg == null) {
+            toast("這個同步資料夾無法直接開啟，請手動開雲端 App，"
+                    + "點進同步資料夾重新整理");
+            return;
+        }
+        if (!isPackageInstalled(pkg)) {
+            toast("這台裝置還沒有安裝 " + cloud + " App，"
+                    + "請先安裝並登入");
+            return;
+        }
+        try {
+            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(
+                    tree, DocumentsContract.getTreeDocumentId(tree));
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(docUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR);
+            i.setPackage(pkg);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(i);
+            toast("在 " + cloud + " 重新整理後，回哈寶寶"
+                    + "重新選擇該資料夾，再同步一次");
+        } catch (Exception e) {
+            // Folder deep-link unsupported on this device/version:
+            // fall back to just opening the cloud app.
+            try {
+                Intent launch = getPackageManager()
+                        .getLaunchIntentForPackage(pkg);
+                if (launch == null) throw new Exception("no launch");
+                startActivity(launch);
+                toast("無法直接開啟同步資料夾，已開啟 " + cloud
+                        + "，請點進同步資料夾重新整理");
+            } catch (Exception e2) {
+                toast("無法開啟 " + cloud + "，請手動開 "
+                        + cloud + " App，點進同步資料夾重新整理");
+            }
+        }
     }
 
     private Button cloudButton(String cloud) {
@@ -3777,6 +3837,18 @@ public class MainActivity extends Activity {
         TextView status = label(syncSummaryText(), 15);
         syncStatusViews.add(status);
         root.addView(status);
+        Button openFolderBtn = bigButton(
+                SyncFolderOpen.buttonLabel(null));
+        openFolderBtn.setTextSize(15);
+        openFolderBtn.setOnClickListener(
+                v -> openSyncFolderInCloudApp());
+        openSyncFolderButtons.add(openFolderBtn);
+        LinearLayout.LayoutParams openFolderLp =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        openFolderLp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        root.addView(openFolderBtn, openFolderLp);
         Button detailBtn = bigButton("詳細診斷 ▸");
         detailBtn.setOnClickListener(v -> {
             syncDetailExpanded = !syncDetailExpanded;
@@ -4219,10 +4291,7 @@ public class MainActivity extends Activity {
     }
 
     private String packageForCloud(String cloud) {
-        if (SyncManager.CLOUD_DRIVE.equals(cloud)) return "com.google.android.apps.docs";
-        if (SyncManager.CLOUD_DROPBOX.equals(cloud)) return "com.dropbox.android";
-        if (SyncManager.CLOUD_ONEDRIVE.equals(cloud)) return "com.microsoft.skydrive";
-        return null;
+        return SyncFolderOpen.packageForCloud(cloud);
     }
 
     private boolean isPackageInstalled(String pkg) {
@@ -4474,9 +4543,10 @@ public class MainActivity extends Activity {
             if (cut > 0 && text.startsWith("同步失敗"))
                 line = text.substring(0, cut) + "（詳情見設定）";
         }
-        // Drive can lag minutes behind another device's progress
-        // file (v2.2 vc70): a finished sync says so on the home
-        // line too, not only in the settings summary.
+        // The Drive/SAF folder listing can stay stale and hide
+        // other devices' progress files (v2.2 vc70, two-step
+        // wording vc71): a finished sync shows the refresh steps
+        // on the home line too, not only in the settings summary.
         if (line.startsWith("同步完成"))
             line += "\n" + SyncStatusText.CLOUD_DELAY_HINT;
         return line;
@@ -5175,6 +5245,7 @@ public class MainActivity extends Activity {
         syncStatusViews.clear();
         syncDetailViews.clear();
         syncDetailButtons.clear();
+        openSyncFolderButtons.clear();
         localDirStatusViews.clear();
         localDirListViews.clear();
         duplicateStatusViews.clear();
