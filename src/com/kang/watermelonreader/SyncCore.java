@@ -1097,6 +1097,54 @@ public final class SyncCore {
         return null;
     }
 
+    /** Batch upload-confirmation decision for ONE cloud listing. */
+    public static class UploadConfirmPlan {
+        /** Parallel to the uploaded list: the confirmed cloud
+         *  file name, or null when that upload is not visible
+         *  in the listing yet. */
+        public final List<String> confirmedNames = new ArrayList<>();
+        /** Indices into the uploaded list not visible yet. */
+        public final List<Integer> unconfirmedIndices =
+                new ArrayList<>();
+        public int confirmedCount = 0;
+    }
+
+    /**
+     * Confirm a whole batch of finished uploads against a single
+     * cloud listing taken after the last upload, instead of
+     * re-listing every books/ folder plus the root after each
+     * book (the listing, not the transfer, dominated sync time
+     * with many small books). Each record is judged
+     * independently by the same findCloudFile rule as the old
+     * per-book confirmation (exact cloud name first, then the
+     * embedded hash prefix, so a provider-renamed file still
+     * confirms), and a confirmed name is NOT consumed: two
+     * records matching the same cloud file both confirm, exactly
+     * as repeated per-book listings would have judged them.
+     * A record missing from the listing is merely unconfirmed —
+     * Drive SAF propagation delay can hide a just-uploaded file
+     * — never proof the upload failed: the caller reports it as
+     * 未確認／請稍後再同步一次 (sync not fully successful) and
+     * the next sync's pre-upload re-list drops it from the
+     * upload plan once it becomes visible, so it is not
+     * uploaded a second time. Caller supplies bare names (root
+     * fallback prefix already stripped).
+     */
+    public static UploadConfirmPlan confirmUploadedFiles(
+            List<Record> uploaded, List<String> cloudNames) {
+        UploadConfirmPlan plan = new UploadConfirmPlan();
+        if (uploaded == null) return plan;
+        for (int i = 0; i < uploaded.size(); i++) {
+            Record r = uploaded.get(i);
+            String confirmed = r == null ? null
+                    : findCloudFile(r, cloudNames);
+            plan.confirmedNames.add(confirmed);
+            if (confirmed != null) plan.confirmedCount++;
+            else plan.unconfirmedIndices.add(i);
+        }
+        return plan;
+    }
+
     /**
      * Is this SAF MIME type a folder? Providers disagree: the Android
      * external-storage provider uses vnd.android.document/directory,
@@ -1232,6 +1280,68 @@ public final class SyncCore {
                 plan.deleteIndices.add(idx.get(k));
         }
         return plan;
+    }
+
+    /**
+     * planDuplicateCleanup over a merged listing spanning several
+     * books/ folders (the sync-start cloudFilesAll snapshot),
+     * without re-listing each folder. The cleanup scope is
+     * unchanged — duplicates are judged INSIDE one folder only:
+     * entries are grouped by folderId first, each group is
+     * ordered oldest-first (modified ascending, stable for ties)
+     * and judged by planDuplicateCleanup, so a same-name copy in
+     * a DIFFERENT books/ folder (or a root-fallback file, which
+     * the caller leaves out or marks with an empty folderId)
+     * never causes a deletion here; folder consolidation owns
+     * the cross-folder case. Entries with a null/empty folderId
+     * (location unknown) are never deleted. Delete indices refer
+     * to the input lists; keptDifferentSize may repeat a name
+     * once per folder that kept it, as the old per-folder
+     * listings reported it. A duplicate that appears after the
+     * snapshot was taken is cleaned next sync, not this one.
+     */
+    public static DuplicatePlan planDuplicateCleanupGrouped(
+            List<String> names, List<Long> sizes,
+            List<Long> modifieds, List<String> folderIds) {
+        DuplicatePlan plan = new DuplicatePlan();
+        if (names == null || sizes == null || folderIds == null)
+            return plan;
+        int n = Math.min(names.size(),
+                Math.min(sizes.size(), folderIds.size()));
+        Map<String, List<Integer>> byFolder = new LinkedHashMap<>();
+        for (int i = 0; i < n; i++) {
+            String folder = folderIds.get(i);
+            String name = names.get(i);
+            if (folder == null || folder.isEmpty()) continue;
+            if (name == null || name.isEmpty()) continue;
+            byFolder.computeIfAbsent(folder,
+                    k -> new ArrayList<>()).add(i);
+        }
+        for (List<Integer> group : byFolder.values()) {
+            // Oldest first so the kept copy is the original
+            // upload; the sort is stable, so equal mtimes keep
+            // listing order (identical name+size either way).
+            group.sort((a, b) -> Long.compare(
+                    modifiedAt(modifieds, a), modifiedAt(modifieds, b)));
+            List<String> groupNames = new ArrayList<>();
+            List<Long> groupSizes = new ArrayList<>();
+            for (int i : group) {
+                groupNames.add(names.get(i));
+                groupSizes.add(sizes.get(i));
+            }
+            DuplicatePlan sub =
+                    planDuplicateCleanup(groupNames, groupSizes);
+            for (int idx : sub.deleteIndices)
+                plan.deleteIndices.add(group.get(idx));
+            plan.keptDifferentSize.addAll(sub.keptDifferentSize);
+        }
+        return plan;
+    }
+
+    private static long modifiedAt(List<Long> modifieds, int i) {
+        if (modifieds == null || i >= modifieds.size()) return 0;
+        Long m = modifieds.get(i);
+        return m == null ? 0 : m;
     }
 
     // ---------- cloud comic cleanup under 漫畫完全不同步 ----------

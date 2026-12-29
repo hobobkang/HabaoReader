@@ -212,6 +212,10 @@ public class MainActivity extends Activity {
     private long lastScanBatchRefreshAt = 0;
     private Bitmap coverPlaceholder;
     private volatile int coverGeneration;
+    // Current cover-grid batching state (ShelfGridBatch);
+    // replaced on every shelf rebuild, null outside the
+    // cover shelf so stale posted slices do nothing.
+    private CoverGridState coverGridState;
     // Floating quick button position as fractions of its travel range
     // (-1 = never moved, use default corner); survives rotation.
     private float floatBtnXFrac = -1f, floatBtnYFrac = -1f;
@@ -1603,6 +1607,7 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.WHITE);
         libraryScroll = scroll;
+        coverGridState = null;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(14), dp(12), dp(14), dp(16));
@@ -2929,75 +2934,263 @@ public class MainActivity extends Activity {
     // read-only original library directory. Books without an
     // embedded cover get a drawn text cover.
 
+    /** State of one cover-grid build (ShelfGridBatch). Rows
+     *  are containers added up front at placeholder height,
+     *  so the shelf's total height, scrollbar and a restored
+     *  scroll position are right from the first frame; only
+     *  visible rows plus one preloaded screen get real cells
+     *  (and queued covers), scrolling builds the rest on
+     *  demand. A shelf rebuild replaces the state, and stale
+     *  posted slices check identity and do nothing. */
+    private class CoverGridState {
+        List<LibraryItem> items;
+        LinearLayout grid;
+        final List<LinearLayout> rows = new ArrayList<>();
+        boolean[] built;
+        int cols;
+        int rowHeightPx;
+        ShelfGridBatch.Profile profile;
+        int batchCells;
+        boolean ensureScheduled;
+    }
+
     private void buildCoverGrid(LinearLayout root,
                                 List<LibraryItem> items) {
         coverGeneration++; // stale queued covers skip instantly
-        float widthDp = getResources().getDisplayMetrics().widthPixels
-                / getResources().getDisplayMetrics().density;
+        android.util.DisplayMetrics metrics =
+                getResources().getDisplayMetrics();
+        float widthDp = metrics.widthPixels / metrics.density;
         int cols = Math.max(2, Math.min(6, (int) (widthDp / 140)));
-        LinearLayout gridRow = null;
-        for (int i = 0; i < items.size(); i++) {
-            if (i % cols == 0) {
-                gridRow = new LinearLayout(this);
-                gridRow.setOrientation(LinearLayout.HORIZONTAL);
-                root.addView(gridRow, new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT));
-            }
-            LibraryItem item = items.get(i);
-            BookStore.Book b = item.coverBook;
-            LinearLayout cell = new LinearLayout(this);
-            cell.setOrientation(LinearLayout.VERTICAL);
-            cell.setPadding(dp(4), dp(4), dp(4), dp(4));
-            boolean selected = librarySelectMode
-                    && itemAllSelected(item);
-            if (selected)
-                cell.setBackgroundColor(Color.rgb(217, 217, 217));
-            if (librarySelectMode) {
-                TextView check = label(selected ? "☑" : "☐", 18);
-                check.setGravity(Gravity.START);
-                if (selected) check.setTypeface(
-                        android.graphics.Typeface.DEFAULT_BOLD);
-                cell.addView(check);
-            }
-            ImageView cover = new ImageView(this);
-            cover.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            // Some tablets render RGB_565 bitmaps blank under
-            // hardware acceleration; software layer fixes it
-            // without giving up the halved cover memory.
-            cover.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
-            android.graphics.drawable.GradientDrawable border =
-                    new android.graphics.drawable.GradientDrawable();
-            border.setColor(Color.WHITE);
-            border.setStroke(dp(1), Color.BLACK);
-            cover.setBackground(border);
-            cover.setContentDescription(item.title);
-            cell.addView(cover, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(180)));
-            TextView title = label(item.title, 14);
-            title.setMaxLines(2);
-            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            title.setGravity(Gravity.CENTER);
-            cell.addView(title);
-            TextView meta = label(item.meta, 13);
-            meta.setGravity(Gravity.CENTER);
-            cell.addView(meta);
-            cell.setOnClickListener(v -> libraryItemClick(item));
-            cell.setOnLongClickListener(
-                    v -> libraryItemLongClick(item));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        // Device profile by make/model only (Pubook/Boox
+        // e-ink small batches, tablet big batches, anything
+        // else middle + measured fine-tuning). Refresh rate
+        // is not a signal: ordinary 60 Hz phones/tablets must
+        // not be treated as e-ink (Kang).
+        ShelfGridBatch.Profile profile = ShelfGridBatch.profileFor(
+                android.os.Build.MANUFACTURER,
+                android.os.Build.BRAND,
+                android.os.Build.MODEL,
+                android.os.Build.DEVICE,
+                android.os.Build.PRODUCT,
+                getResources().getConfiguration()
+                        .smallestScreenWidthDp);
+        CoverGridState state = new CoverGridState();
+        state.items = items;
+        state.cols = cols;
+        state.profile = profile;
+        state.batchCells = profile.batchCells;
+        float fontScale = metrics.density > 0
+                ? metrics.scaledDensity / metrics.density : 1f;
+        state.rowHeightPx = dp(ShelfGridBatch.estRowHeightDp(
+                librarySelectMode, fontScale));
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        state.grid = grid;
+        root.addView(grid, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        int totalRows = ShelfGridBatch.totalRows(
+                items.size(), cols);
+        state.built = new boolean[totalRows];
+        for (int r = 0; r < totalRows; r++) {
+            LinearLayout gridRow = new LinearLayout(this);
+            gridRow.setOrientation(LinearLayout.HORIZONTAL);
+            grid.addView(gridRow, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    state.rowHeightPx));
+            state.rows.add(gridRow);
+        }
+        coverGridState = state;
+        // First frame: visible rows + preloaded screen,
+        // capped per profile so entering a several-hundred-
+        // book shelf stays fast on e-ink; posted slices and
+        // scrolling build the rest. Display height overstates
+        // the viewport (header/bottom bar), which only adds
+        // a little extra preload, still under the cap.
+        int visibleEst = ShelfGridBatch.visibleRows(
+                metrics.heightPixels, state.rowHeightPx);
+        int initRows = ShelfGridBatch.initialRows(visibleEst,
+                visibleEst * profile.preloadScreens, cols,
+                profile.kind, items.size());
+        long t0 = System.nanoTime();
+        int initCells = 0;
+        for (int r = 0; r < initRows; r++) {
+            buildCoverRow(state, r);
+            initCells += ShelfGridBatch.cellsInRow(
+                    r, items.size(), cols);
+        }
+        if (initCells > 0) {
+            // Seed the adaptive batch size from how long the
+            // first build actually took on this device.
+            long elapsedMs = (System.nanoTime() - t0)
+                    / 1000000L;
+            long perBatchMs = elapsedMs * state.batchCells
+                    / initCells;
+            state.batchCells = ShelfGridBatch.adjustBatchCells(
+                    state.batchCells, perBatchMs, profile);
+        }
+        if (libraryScroll != null)
+            libraryScroll.setOnScrollChangeListener(
+                    (v, sx, sy, osx, osy) ->
+                            scheduleCoverRows(state));
+        // After layout (and any scroll restore): fill the
+        // visible + preload range wherever it landed. This
+        // also covers a deep restored position (multi-select
+        // toggle), whose rows are built on demand instead of
+        // rebuilding every cell above them.
+        grid.post(() -> scheduleCoverRows(state));
+    }
+
+    /** Queue one ensure pass on the next frame; scroll
+     *  events during a fling coalesce into a single pass. */
+    private void scheduleCoverRows(CoverGridState state) {
+        if (state != coverGridState || state.ensureScheduled)
+            return;
+        state.ensureScheduled = true;
+        state.grid.post(() -> {
+            state.ensureScheduled = false;
+            ensureCoverRows(state);
+        });
+    }
+
+    /** Build the missing rows in the visible + preload
+     *  range, at most one batch slice; if more are missing
+     *  (fast fling, jump to the bottom), the next slice is
+     *  posted so titles appear progressively without a long
+     *  frame. Rows outside the range stay placeholders and
+     *  their covers are never queued. */
+    private void ensureCoverRows(CoverGridState state) {
+        if (state != coverGridState || libraryScroll == null
+                || !state.grid.isAttachedToWindow())
+            return;
+        int viewportH = libraryScroll.getHeight();
+        if (viewportH <= 0) return;
+        int gridTop = state.grid.getTop();
+        if (state.grid.getParent() instanceof View)
+            gridTop += ((View) state.grid.getParent()).getTop();
+        int totalRows = state.rows.size();
+        int[] visible = ShelfGridBatch.visibleRowRange(
+                libraryScroll.getScrollY(), viewportH, gridTop,
+                state.rowHeightPx, totalRows);
+        if (visible[1] < visible[0]) return;
+        int preloadRows = ShelfGridBatch.visibleRows(
+                viewportH, state.rowHeightPx)
+                * state.profile.preloadScreens;
+        int[] range = ShelfGridBatch.buildRange(
+                visible[0], visible[1], preloadRows, totalRows);
+        // Priority: visible rows first, then the preload
+        // below, then the preload above.
+        List<Integer> missing = new ArrayList<>();
+        for (int r = visible[0]; r <= range[1]; r++)
+            if (!state.built[r]) missing.add(r);
+        for (int r = range[0]; r < visible[0]; r++)
+            if (!state.built[r]) missing.add(r);
+        if (missing.isEmpty()) return;
+        long t0 = System.nanoTime();
+        int builtCells = 0;
+        int done = 0;
+        for (int r : missing) {
+            int cells = ShelfGridBatch.cellsInRow(
+                    r, state.items.size(), state.cols);
+            // Always build at least one row per slice, even
+            // if a row alone exceeds the batch budget.
+            if (builtCells > 0
+                    && builtCells + cells > state.batchCells)
+                break;
+            buildCoverRow(state, r);
+            builtCells += cells;
+            done++;
+        }
+        long elapsedMs = (System.nanoTime() - t0) / 1000000L;
+        state.batchCells = ShelfGridBatch.adjustBatchCells(
+                state.batchCells, elapsedMs, state.profile);
+        // More missing in range: next slice next frame. Range
+        // done: one re-check, because built rows' real
+        // heights may have shifted the range by a row; that
+        // pass either builds the extra row or finds nothing
+        // and stops, so this cannot loop.
+        if (done < missing.size() || builtCells > 0)
+            scheduleCoverRows(state);
+    }
+
+    /** Fill one placeholder row with its cells (exactly the
+     *  cells the old build-everything grid made, in the same
+     *  order, each capturing its own item for tap/long-press)
+     *  and let the row take its real height. */
+    private void buildCoverRow(CoverGridState state, int row) {
+        if (state.built[row]) return;
+        state.built[row] = true;
+        LinearLayout gridRow = state.rows.get(row);
+        int start = row * state.cols;
+        int end = Math.min(state.items.size(),
+                start + state.cols);
+        for (int i = start; i < end; i++) {
+            LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams
+                                    .WRAP_CONTENT, 1f);
             lp.setMargins(dp(2), dp(2), dp(2), dp(2));
-            gridRow.addView(cell, lp);
-            loadCoverAsync(b, cover);
+            gridRow.addView(
+                    buildCoverCell(state.items.get(i)), lp);
         }
-        if (gridRow != null && items.size() % cols != 0) {
-            for (int i = items.size() % cols; i < cols; i++) {
-                View spacer = new View(this);
-                gridRow.addView(spacer, new LinearLayout.LayoutParams(
-                        0, 1, 1f));
-            }
+        for (int i = end - start; i < state.cols; i++) {
+            View spacer = new View(this);
+            gridRow.addView(spacer, new LinearLayout.LayoutParams(
+                    0, 1, 1f));
         }
+        LinearLayout.LayoutParams rowLp =
+                (LinearLayout.LayoutParams)
+                        gridRow.getLayoutParams();
+        rowLp.height = LinearLayout.LayoutParams.WRAP_CONTENT;
+        gridRow.setLayoutParams(rowLp);
+    }
+
+    private LinearLayout buildCoverCell(LibraryItem item) {
+        BookStore.Book b = item.coverBook;
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setPadding(dp(4), dp(4), dp(4), dp(4));
+        boolean selected = librarySelectMode
+                && itemAllSelected(item);
+        if (selected)
+            cell.setBackgroundColor(Color.rgb(217, 217, 217));
+        if (librarySelectMode) {
+            TextView check = label(selected ? "☑" : "☐", 18);
+            check.setGravity(Gravity.START);
+            if (selected) check.setTypeface(
+                    android.graphics.Typeface.DEFAULT_BOLD);
+            cell.addView(check);
+        }
+        ImageView cover = new ImageView(this);
+        cover.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        // Some tablets render RGB_565 bitmaps blank under
+        // hardware acceleration; software layer fixes it
+        // without giving up the halved cover memory.
+        cover.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
+        android.graphics.drawable.GradientDrawable border =
+                new android.graphics.drawable.GradientDrawable();
+        border.setColor(Color.WHITE);
+        border.setStroke(dp(1), Color.BLACK);
+        cover.setBackground(border);
+        cover.setContentDescription(item.title);
+        cell.addView(cover, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(180)));
+        // Title/meta are the placeholder while the cover
+        // loads: the book is identifiable (and tappable)
+        // before its cover arrives.
+        TextView title = label(item.title, 14);
+        title.setMaxLines(2);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setGravity(Gravity.CENTER);
+        cell.addView(title);
+        TextView meta = label(item.meta, 13);
+        meta.setGravity(Gravity.CENTER);
+        cell.addView(meta);
+        cell.setOnClickListener(v -> libraryItemClick(item));
+        cell.setOnLongClickListener(
+                v -> libraryItemLongClick(item));
+        loadCoverAsync(b, cover);
+        return cell;
     }
 
     private File coverCacheDir() {

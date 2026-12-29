@@ -763,6 +763,14 @@ public class SyncManager {
     private static class Child {
         String docId; String name; String mime; long size; long modified;
         Uri uri;
+        /** docId of the folder this entry was listed from
+         *  (cloud books/ listings and root fallback only; ""
+         *  elsewhere). Lets dedupeCloudBookFiles judge
+         *  duplicates inside one folder from the merged
+         *  cloudFilesAll snapshot instead of re-listing every
+         *  books/ folder; consolidateBooksDirs updates it when
+         *  it moves a file into the canonical folder. */
+        String parentDocId = "";
         /** Name of the folder this file sits in (scan only;
          *  "" elsewhere). Comics take their series name from
          *  it (ComicSeries) — but only from a subfolder: a
@@ -3123,6 +3131,7 @@ public class SyncManager {
                 try {
                     for (Child ch : listChildren(tree, dir.docId,
                             "列舉雲端 books/ 資料夾…")) {
+                        ch.parentDocId = dir.docId;
                         cloudFileByName.put(ch.name, ch);
                         cloudFilesAll.computeIfAbsent(ch.name,
                                 k -> new ArrayList<>()).add(ch);
@@ -3145,7 +3154,7 @@ public class SyncManager {
             // identical name). Folder merging above never
             // touched these; clean them before planning so
             // downloads/uploads see one copy per name.
-            dedupeCloudBookFiles(tree, booksDirs, cloudFileByName,
+            dedupeCloudBookFiles(booksDirs, cloudFileByName,
                     cloudFilesAll, progress, result);
             // 漫畫完全不同步 cleanup (Kang 2026-12-15): remove
             // comic files mistakenly synced into books/ earlier.
@@ -3161,6 +3170,7 @@ public class SyncManager {
                 if (ch.name.startsWith(FALLBACK_PREFIX)) {
                     String bare = ch.name.substring(
                             FALLBACK_PREFIX.length());
+                    ch.parentDocId = rootDocId;
                     cloudFileByName.put(bare, ch);
                     cloudFilesAll.computeIfAbsent(bare,
                             k -> new ArrayList<>()).add(ch);
@@ -3420,6 +3430,7 @@ public class SyncManager {
                     for (Child dir : booksDirs)
                         for (Child f : listChildren(tree, dir.docId,
                                 "上傳前再次確認雲端已有書籍…")) {
+                            f.parentDocId = dir.docId;
                             present.add(f.name);
                             cloudFileByName.put(f.name, f);
                             if (!cloudNames.contains(f.name))
@@ -3452,9 +3463,19 @@ public class SyncManager {
                 }
             }
 
-            // Uploads, each verified afterwards by re-listing the cloud
-            // folder: an upload only counts when the file is actually
-            // visible in the cloud listing.
+            // Uploads, verified afterwards by ONE re-listing of the
+            // cloud folders after the last upload (batch confirm
+            // below): an upload only counts when the file is
+            // actually visible in that listing. Confirming after
+            // every book re-listed all books/ folders + root each
+            // time and dominated sync time with many books; the
+            // batch listing also gives earlier uploads the whole
+            // remaining upload time to propagate. A book still not
+            // visible is 未確認 (not failed): reported below, sync
+            // counts as not fully successful, and the next sync's
+            // pre-upload re-list drops it once visible instead of
+            // uploading a second copy.
+            List<SyncCore.Record> pendingConfirm = new ArrayList<>();
             int upTotal = plan.uploads.size();
             for (int i = 0; i < upTotal; i++) {
                 SyncCore.Record r = plan.uploads.get(i);
@@ -3522,7 +3543,8 @@ public class SyncManager {
                     }
                     // Verify: provider may rename the file (extension
                     // handling); adopt the actual display name, then
-                    // confirm it appears in a fresh cloud listing.
+                    // queue for the batch confirmation after the
+                    // last upload (one cloud listing for all).
                     String actualName = queryDisplayName(created,
                             "確認雲端上傳檔名《" + r.title + "》…");
                     if (actualName != null && !actualName.isEmpty()) {
@@ -3531,16 +3553,7 @@ public class SyncManager {
                                 ? actualName.substring(FALLBACK_PREFIX.length())
                                 : actualName;
                     }
-                    String confirmed = confirmCloudFile(tree, rootDocId,
-                            booksDirs, booksDir, r);
-                    if (confirmed != null) {
-                        r.cloudFile = confirmed;
-                        result.uploaded++;
-                    } else {
-                        result.uploadUnconfirmed++;
-                        result.skippedTitles.add(r.title
-                                + "（上傳後雲端清單未確認，請稍後再同步一次）");
-                    }
+                    pendingConfirm.add(r);
                 } catch (Exception e) {
                     if (operationCancelled()) throw e;
                     result.skippedTitles.add(r.title
@@ -3557,6 +3570,19 @@ public class SyncManager {
                         }
                     }
                 }
+            }
+
+            // Batch-confirm every finished upload against a
+            // single fresh cloud listing. If the sync is
+            // cancelled/timed out mid-upload this never runs and
+            // the already-uploaded files are reconciled next sync
+            // (pre-upload re-list), same as an abandoned upload
+            // before; confirming after a cancel was requested
+            // would only delay the stop.
+            if (!pendingConfirm.isEmpty()) {
+                stage(progress, 55, "上傳後確認雲端清單…");
+                confirmUploadedBatch(tree, rootDocId, booksDirs,
+                        booksDir, pendingConfirm, result);
             }
 
             // Downloads.
@@ -4585,78 +4611,98 @@ public class SyncManager {
      * Delete same-name duplicate book files inside each books/
      * folder (Kang 2026-12-15: every book twice under the
      * identical cloud name). Decision logic is
-     * SyncCore.planDuplicateCleanup: only same name + same known
-     * size copies beyond the first (oldest) are deleted; size
-     * differences keep everything and are noted. A failed delete
-     * keeps the copy for the next sync and is noted, but does
-     * not fail the sync — the book itself is present either way.
-     * cloudFileByName/cloudFilesAll are updated in place.
+     * SyncCore.planDuplicateCleanupGrouped (per-folder
+     * planDuplicateCleanup): only same name + same known size
+     * copies beyond the first (oldest) IN THE SAME folder are
+     * deleted; size differences keep everything and are noted.
+     * A failed delete keeps the copy for the next sync and is
+     * noted, but does not fail the sync — the book itself is
+     * present either way. cloudFileByName/cloudFilesAll are
+     * updated in place.
+     *
+     * Judged from the sync-start cloudFilesAll snapshot (each
+     * entry's parentDocId says which books/ folder it was listed
+     * from; consolidateBooksDirs, the only step between the
+     * listing and here, keeps docId/parentDocId and removals in
+     * sync) instead of re-listing every books/ folder a second
+     * time. A books/ folder whose sync-start listing failed
+     * contributes no entries, so its duplicates wait for the
+     * next sync (the listing failure is already noted above),
+     * as does a duplicate that only appears mid-sync.
      */
-    private void dedupeCloudBookFiles(Uri tree, List<Child> booksDirs,
+    private void dedupeCloudBookFiles(List<Child> booksDirs,
             Map<String, Child> cloudFileByName,
             Map<String, List<Child>> cloudFilesAll,
             ProgressListener progress, Result result)
             throws Exception {
+        java.util.Set<String> dirIds = new java.util.HashSet<>();
+        for (Child dir : booksDirs) dirIds.add(dir.docId);
+        // Files only, and only from a books/ folder still in
+        // scope (root-fallback entries carry the root docId and
+        // are out of scope, as before).
+        List<Child> files = new ArrayList<>();
+        for (List<Child> copies : cloudFilesAll.values())
+            for (Child ch : copies)
+                if (!SyncCore.isDirectoryMime(ch.mime)
+                        && dirIds.contains(ch.parentDocId))
+                    files.add(ch);
+        if (files.isEmpty()) return;
+        List<String> names = new ArrayList<>();
+        List<Long> sizes = new ArrayList<>();
+        List<Long> modifieds = new ArrayList<>();
+        List<String> folderIds = new ArrayList<>();
+        for (Child ch : files) {
+            names.add(ch.name);
+            sizes.add(ch.size);
+            modifieds.add(ch.modified);
+            folderIds.add(ch.parentDocId);
+        }
+        SyncCore.DuplicatePlan plan =
+                SyncCore.planDuplicateCleanupGrouped(
+                        names, sizes, modifieds, folderIds);
+        for (String name : plan.keptDifferentSize)
+            result.note = appendNote(result.note,
+                    "《" + name + "》雲端有同名檔案但大小不同，"
+                    + "兩份都保留");
+        if (plan.deleteIndices.isEmpty()) return;
+        stage(progress, 22, "清理雲端重複書檔…");
+        java.util.Set<Integer> deleteSet =
+                new java.util.HashSet<>(plan.deleteIndices);
         int deleted = 0, failed = 0;
-        for (Child dir : booksDirs) {
-            List<Child> children;
+        for (int idx : plan.deleteIndices) {
+            checkpoint();
+            Child dup = files.get(idx);
             try {
-                children = listChildren(tree, dir.docId,
-                        "檢查雲端 " + dir.name + " 重複書檔…");
+                if (!deleteDocumentCancellable(dup.uri,
+                        "刪除雲端重複書檔《" + dup.name + "》…"))
+                    throw new IOException("provider 拒絕刪除");
+                deleted++;
+                List<Child> copies = cloudFilesAll.get(dup.name);
+                if (copies != null)
+                    copies.removeIf(c -> c.docId.equals(dup.docId));
+                // Point the name at a surviving copy: prefer one
+                // in the same folder that this plan kept, else
+                // any copy still listed, else drop the name.
+                Child survivor = null;
+                for (int i = 0; i < files.size(); i++) {
+                    Child ch = files.get(i);
+                    if (ch.name.equals(dup.name)
+                            && ch.parentDocId.equals(dup.parentDocId)
+                            && !deleteSet.contains(i)) {
+                        survivor = ch;
+                        break;
+                    }
+                }
+                if (survivor == null && copies != null
+                        && !copies.isEmpty())
+                    survivor = copies.get(0);
+                if (survivor != null)
+                    cloudFileByName.put(dup.name, survivor);
+                else
+                    cloudFileByName.remove(dup.name);
             } catch (Exception e) {
                 if (operationCancelled()) throw e;
-                result.note = appendNote(result.note,
-                        "雲端 " + dir.name + " 重複書檔檢查列舉失敗（"
-                        + e.getMessage() + "），下次同步再試");
-                continue;
-            }
-            // Files only, oldest first so the kept copy is the
-            // original upload.
-            List<Child> files = new ArrayList<>();
-            for (Child ch : children)
-                if (!SyncCore.isDirectoryMime(ch.mime)) files.add(ch);
-            files.sort((a, b) -> Long.compare(a.modified, b.modified));
-            List<String> names = new ArrayList<>();
-            List<Long> sizes = new ArrayList<>();
-            for (Child ch : files) {
-                names.add(ch.name);
-                sizes.add(ch.size);
-            }
-            SyncCore.DuplicatePlan plan =
-                    SyncCore.planDuplicateCleanup(names, sizes);
-            for (String name : plan.keptDifferentSize)
-                result.note = appendNote(result.note,
-                        "《" + name + "》雲端有同名檔案但大小不同，"
-                        + "兩份都保留");
-            if (plan.deleteIndices.isEmpty()) continue;
-            stage(progress, 22, "清理雲端重複書檔…");
-            for (int idx : plan.deleteIndices) {
-                checkpoint();
-                Child dup = files.get(idx);
-                try {
-                    if (!deleteDocumentCancellable(dup.uri,
-                            "刪除雲端重複書檔《" + dup.name + "》…"))
-                        throw new IOException("provider 拒絕刪除");
-                    deleted++;
-                    List<Child> copies = cloudFilesAll.get(dup.name);
-                    if (copies != null)
-                        copies.removeIf(c -> c.docId.equals(dup.docId));
-                    // Point the name at a surviving copy.
-                    Child survivor = null;
-                    for (Child ch : files)
-                        if (ch.name.equals(dup.name)
-                                && !ch.docId.equals(dup.docId)
-                                && !plan.deleteIndices.contains(
-                                        files.indexOf(ch))) {
-                            survivor = ch;
-                            break;
-                        }
-                    if (survivor != null)
-                        cloudFileByName.put(dup.name, survivor);
-                } catch (Exception e) {
-                    if (operationCancelled()) throw e;
-                    failed++;
-                }
+                failed++;
             }
         }
         if (deleted > 0)
@@ -4787,11 +4833,13 @@ public class SyncManager {
                         for (Child c : copies)
                             if (c.docId.equals(ch.docId)) {
                                 c.docId = newDocId;
+                                c.parentDocId = canonical.docId;
                                 c.uri = DocumentsContract
                                         .buildDocumentUriUsingTree(
                                                 tree, newDocId);
                             }
                     ch.docId = newDocId;
+                    ch.parentDocId = canonical.docId;
                     ch.uri = DocumentsContract
                             .buildDocumentUriUsingTree(tree, newDocId);
                     canonicalByName.put(ch.name, ch);
@@ -4845,12 +4893,20 @@ public class SyncManager {
                     + "已合併讀取（書不會遺失），下次同步再試");
     }
 
-    /** Re-list the cloud folder after an upload and confirm the book
-     *  file is really there. Returns the confirmed cloud file name
-     *  (without the root-fallback prefix), or null if not visible yet. */
-    private String confirmCloudFile(Uri tree, String rootDocId,
-                                    List<Child> booksDirs, Child uploadDir,
-                                    SyncCore.Record r) {
+    /** Re-list the cloud folders ONCE after a batch of uploads
+     *  and confirm each finished upload is really there
+     *  (SyncCore.confirmUploadedFiles). Confirmed uploads count
+     *  as uploaded and adopt the confirmed cloud name; ones not
+     *  visible yet (Drive propagation delay) count as
+     *  uploadUnconfirmed with the same 未確認 message as the old
+     *  per-book confirmation — the sync reports 未完全成功 and
+     *  the next sync reconciles instead of re-uploading. A
+     *  folder listing that fails contributes no names (its
+     *  uploads simply stay unconfirmed this round); a cancel
+     *  during the listing still stops the sync. */
+    private void confirmUploadedBatch(Uri tree, String rootDocId,
+            List<Child> booksDirs, Child uploadDir,
+            List<SyncCore.Record> pendingConfirm, Result result) {
         List<String> names = new ArrayList<>();
         List<Child> dirs = new ArrayList<>(booksDirs);
         if (uploadDir != null && !dirs.contains(uploadDir))
@@ -4873,7 +4929,20 @@ public class SyncManager {
             throw new IllegalStateException(e);
         } catch (Exception ignored) {}
         checkpointUnchecked();
-        return SyncCore.findCloudFile(r, names);
+        SyncCore.UploadConfirmPlan confirm =
+                SyncCore.confirmUploadedFiles(pendingConfirm, names);
+        for (int i = 0; i < pendingConfirm.size(); i++) {
+            SyncCore.Record r = pendingConfirm.get(i);
+            String confirmed = confirm.confirmedNames.get(i);
+            if (confirmed != null) {
+                r.cloudFile = confirmed;
+                result.uploaded++;
+            } else {
+                result.uploadUnconfirmed++;
+                result.skippedTitles.add(r.title
+                        + "（上傳後雲端清單未確認，請稍後再同步一次）");
+            }
+        }
     }
 
     // ---------- duplicate downloaded copies: check + cleanup ----------

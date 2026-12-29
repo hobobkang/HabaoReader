@@ -1393,6 +1393,122 @@ public class SyncCoreTest {
                 && dupProgress.keptDifferentSize.isEmpty(),
                 "dup files: progress and temp files untouched");
 
+        // ---- grouped duplicate cleanup (merged snapshot) ----
+        // Same name+size in DIFFERENT books/ folders is folder
+        // consolidation's case, never deleted here; duplicates
+        // inside one folder delete all but the oldest there,
+        // even when another folder holds an older copy.
+        SyncCore.DuplicatePlan dupGrouped =
+                SyncCore.planDuplicateCleanupGrouped(
+                        Arrays.asList(
+                                "a__0123456789ab.epub",   // 0 books, newer
+                                "a__0123456789ab.epub",   // 1 books (1), oldest overall
+                                "a__0123456789ab.epub",   // 2 books, oldest in books
+                                "b__0123456789ac.epub",   // 3 books
+                                "b__0123456789ac.epub"),  // 4 books (1)
+                        Arrays.asList(500L, 500L, 500L, 700L, 700L),
+                        Arrays.asList(300L, 100L, 200L, 100L, 100L),
+                        Arrays.asList("books", "books1", "books",
+                                "books", "books1"));
+        check(dupGrouped.deleteIndices.equals(Arrays.asList(0))
+                && dupGrouped.keptDifferentSize.isEmpty(),
+                "dup grouped: cross-folder copies kept, "
+                + "in-folder dup deletes newer, keeps folder-oldest");
+        // Different size inside one folder: keep + report once
+        // per folder; unknown folder (root fallback / unscoped)
+        // entries are never deleted.
+        SyncCore.DuplicatePlan dupGroupedDiff =
+                SyncCore.planDuplicateCleanupGrouped(
+                        Arrays.asList(
+                                "a__0123456789ab.epub",   // 0 books
+                                "a__0123456789ab.epub",   // 1 books, diff size
+                                "c__0123456789ad.epub",   // 2 unknown folder
+                                "c__0123456789ad.epub",   // 3 unknown folder
+                                "d__0123456789ae.epub",   // 4 books
+                                "d__0123456789ae.epub"),  // 5 books, unknown size
+                        Arrays.asList(500L, 600L, 500L, 500L, 0L, 0L),
+                        Arrays.asList(100L, 200L, 100L, 200L,
+                                100L, 200L),
+                        Arrays.asList("books", "books", "", null,
+                                "books", "books"));
+        check(dupGroupedDiff.deleteIndices.isEmpty()
+                && dupGroupedDiff.keptDifferentSize.equals(
+                        Arrays.asList("a__0123456789ab.epub",
+                                "d__0123456789ae.epub")),
+                "dup grouped: diff/unknown size kept+reported, "
+                + "unknown-folder copies untouched");
+        check(SyncCore.planDuplicateCleanupGrouped(
+                        null, null, null, null)
+                        .deleteIndices.isEmpty()
+                && SyncCore.planDuplicateCleanupGrouped(
+                        Arrays.asList("a__0123456789ab.epub",
+                                "a__0123456789ab.epub"),
+                        Arrays.asList(500L, 500L), null,
+                        Arrays.asList("books", "books"))
+                        .deleteIndices.equals(Arrays.asList(1)),
+                "dup grouped: null inputs safe, missing mtimes "
+                + "keep listing order");
+
+        // ---- batch upload confirmation (one listing) ----
+        SyncCore.Record up1 = new SyncCore.Record();
+        up1.title = "甲"; up1.format = "epub";
+        up1.hash = "aaaa1111bbbb" + "0".repeat(52);
+        up1.cloudFile = "甲__aaaa1111bbbb.epub";
+        SyncCore.Record up2 = new SyncCore.Record();
+        up2.title = "乙"; up2.format = "epub";
+        up2.hash = "cccc2222dddd" + "0".repeat(52);
+        up2.cloudFile = "乙__cccc2222dddd.epub";
+        SyncCore.Record up3 = new SyncCore.Record();
+        up3.title = "丙"; up3.format = "pdf";
+        up3.hash = "eeee3333ffff" + "0".repeat(52);
+        up3.cloudFile = "丙__eeee3333ffff.pdf";
+        // 乙 not visible yet (propagation delay), 丙 visible
+        // under a provider-renamed name (hash prefix matches).
+        SyncCore.UploadConfirmPlan batch =
+                SyncCore.confirmUploadedFiles(
+                        Arrays.asList(up1, up2, up3),
+                        Arrays.asList("甲__aaaa1111bbbb.epub",
+                                "丙 (1)__eeee3333ffff.pdf",
+                                "別人的書__999988887777.epub"));
+        check(batch.confirmedCount == 2
+                && "甲__aaaa1111bbbb.epub".equals(
+                        batch.confirmedNames.get(0))
+                && batch.confirmedNames.get(1) == null
+                && "丙 (1)__eeee3333ffff.pdf".equals(
+                        batch.confirmedNames.get(2))
+                && batch.unconfirmedIndices.equals(
+                        Arrays.asList(1)),
+                "batch confirm: exact + hash-prefix confirm, "
+                + "missing one unconfirmed only");
+        // Empty/failed listing: everything unconfirmed, nothing
+        // judged failed; empty batch confirms nothing.
+        SyncCore.UploadConfirmPlan batchNone =
+                SyncCore.confirmUploadedFiles(
+                        Arrays.asList(up1, up2), null);
+        check(batchNone.confirmedCount == 0
+                && batchNone.unconfirmedIndices.equals(
+                        Arrays.asList(0, 1)),
+                "batch confirm: no listing leaves all unconfirmed");
+        check(SyncCore.confirmUploadedFiles(
+                        new ArrayList<>(),
+                        Arrays.asList("甲__aaaa1111bbbb.epub"))
+                        .confirmedNames.isEmpty()
+                && SyncCore.confirmUploadedFiles(null, null)
+                        .confirmedCount == 0,
+                "batch confirm: empty/null batch safe");
+        // A confirmed name is not consumed (old per-book
+        // listings judged each record independently), and a
+        // root-fallback bare name confirms the same way.
+        SyncCore.Record up1Again = up1.copy();
+        SyncCore.UploadConfirmPlan batchDup =
+                SyncCore.confirmUploadedFiles(
+                        Arrays.asList(up1, up1Again),
+                        Arrays.asList("甲__aaaa1111bbbb.epub"));
+        check(batchDup.confirmedCount == 2
+                && batchDup.unconfirmedIndices.isEmpty(),
+                "batch confirm: same cloud file confirms both, "
+                + "not consumed");
+
         // ---- cloud comic cleanup under 漫畫完全不同步 ----
         // Kang 2026-12-15: remove mistakenly-synced comics from
         // cloud books/, narrowly: original-library comic only.
