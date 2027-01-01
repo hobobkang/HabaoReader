@@ -124,6 +124,17 @@ public class MainActivity extends Activity {
     private int sleepMinutes;
     // Dictionary mode (v2.2): 0 = 線上查, 1 = 離線查.
     private int dictMode;
+    // Eye-care mode (v2.4 vc77, Kang): warm paper colours +
+    // optional night dark page for tablet/phone text
+    // reading. Persisted per device; never applied on a
+    // known e-ink make (brand/model only) or on comic /
+    // PDF-original image pages. Defaults: off, strength
+    // 50, night never, auto hours 22:00-07:00 when chosen.
+    private boolean eyeCareEnabled;
+    private int eyeStrength = EyeCare.DEFAULT_STRENGTH;
+    private int eyeNightMode = EyeCare.NIGHT_OFF;
+    private int eyeNightStart = EyeCare.DEFAULT_NIGHT_START;
+    private int eyeNightEnd = EyeCare.DEFAULT_NIGHT_END;
     private volatile boolean dictDownloading = false;
     private volatile String dictDownloadStage = "";
     private boolean autoTurning = false;
@@ -169,6 +180,12 @@ public class MainActivity extends Activity {
         toast("睡眠定時到，關閉軟體");
         exitApp();
     };
+    // Auto night boundary flip while reading: re-apply eye
+    // colours exactly at the start/end hour, no polling.
+    private final Runnable eyeCareTask = () -> {
+        applyEyeCare();
+        scheduleEyeCareCheck();
+    };
     // Library search query (session only; empty = show all).
     private String libraryQuery = "";
     // Update check (GitHub latest release, at most once a
@@ -187,7 +204,14 @@ public class MainActivity extends Activity {
     private List<ReaderExtras.Chunk> ttsChunks;
     private int ttsChunkIndex = 0;
     private BookStore.Book ttsBook;
+    private int ttsRateIndex = 0;
+    // Utterance identity guard: restarting a chunk for a
+    // speed change flushes the old utterance, whose late
+    // onDone/onError must not advance the chunk index.
+    private int ttsUtteranceSeq = 0;
+    private String ttsCurrentUtteranceId;
     private Button quickTtsBtn;
+    private Button[] quickTtsRateBtns;
     private String pendingNotesText;
     private String pendingNotesName;
     // Library multi-select (Kang): long-press a book/series to
@@ -333,6 +357,8 @@ public class MainActivity extends Activity {
     private Button quickHorizBtn, quickVertBtn;
     private Button quickS2tOffBtn, quickS2tOnBtn;
     private Button quickBookmarkBtn;
+    private TextView quickEyeLabel;
+    private SeekBar quickEyeBar;
     private TextView quickNote;
     // Settings-panel controls that the quick panel can also change;
     // kept so opening settings re-syncs them (v1.9).
@@ -572,6 +598,21 @@ public class MainActivity extends Activity {
                 safeInt("sleepMinutes", 0)));
         dictMode = Math.max(0, Math.min(1,
                 safeInt("dictMode", 0)));
+        // vc80: 1.15x removed; migrate old five-step index.
+        int savedRate = safeInt("ttsRateIndexV2", -1);
+        ttsRateIndex = savedRate >= 0
+                ? ReaderExtras.clampTtsRateIndex(savedRate)
+                : ReaderExtras.migrateOldTtsRateIndex(
+                        safeInt("ttsRateIndex", 0));
+        eyeCareEnabled = safeBool("eyeCareEnabled", false);
+        eyeStrength = EyeCare.clampStrength(safeInt(
+                "eyeStrength", EyeCare.DEFAULT_STRENGTH));
+        eyeNightMode = EyeCare.clampNightMode(safeInt(
+                "eyeNightMode", EyeCare.NIGHT_OFF));
+        eyeNightStart = EyeCare.clampHour(safeInt(
+                "eyeNightStart", EyeCare.DEFAULT_NIGHT_START));
+        eyeNightEnd = EyeCare.clampHour(safeInt(
+                "eyeNightEnd", EyeCare.DEFAULT_NIGHT_END));
         floatBtnXFrac = safeFloat("floatBtnXFrac", -1f);
         floatBtnYFrac = safeFloat("floatBtnYFrac", -1f);
         autoSync = safeBool("autoSync", false);
@@ -748,6 +789,7 @@ public class MainActivity extends Activity {
         // keeps its remaining time for the next resume
         // instead of closing the app from the background.
         readerTimerHandler.removeCallbacks(autoTurnTask);
+        readerTimerHandler.removeCallbacks(eyeCareTask);
         if (sleepDeadlineAt > 0) {
             sleepRemainingMs = Math.max(0,
                     sleepDeadlineAt
@@ -764,6 +806,8 @@ public class MainActivity extends Activity {
         // Background time never counts: restart the clock.
         statsLastTickAt = System.currentTimeMillis();
         statsLastActivityAt = statsLastTickAt;
+        applyEyeCare();
+        scheduleEyeCareCheck();
         if (inReader) {
             statsHandler.removeCallbacks(statsTick);
             statsHandler.postDelayed(statsTick, 30 * 1000L);
@@ -1122,6 +1166,12 @@ public class MainActivity extends Activity {
                 .putInt("autoPageSeconds", autoPageSeconds)
                 .putInt("sleepMinutes", sleepMinutes)
                 .putInt("dictMode", dictMode)
+                .putInt("ttsRateIndexV2", ttsRateIndex)
+                .putBoolean("eyeCareEnabled", eyeCareEnabled)
+                .putInt("eyeStrength", eyeStrength)
+                .putInt("eyeNightMode", eyeNightMode)
+                .putInt("eyeNightStart", eyeNightStart)
+                .putInt("eyeNightEnd", eyeNightEnd)
                 .putFloat("floatBtnXFrac", floatBtnXFrac)
                 .putFloat("floatBtnYFrac", floatBtnYFrac)
                 .apply();
@@ -5707,6 +5757,8 @@ public class MainActivity extends Activity {
         root.addView(warmthOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        applyEyeCare();
+        scheduleEyeCareCheck();
         setContentView(root);
         updateFooter();
     }
@@ -6184,6 +6236,48 @@ public class MainActivity extends Activity {
         quickS2tOnBtn.setOnClickListener(v -> applyS2tEnabled(true));
         card.addView(row(quickS2tOffBtn, quickS2tOnBtn));
 
+        // Eye-care strength slider only (Kang 2027-01-01):
+        // just the bar, no extra switch here — dragging it
+        // on a tablet/phone turns eye care on and warms the
+        // page live, same setting as the settings slider.
+        // On e-ink / image pages it is greyed out with a
+        // plain note (see refreshQuickPanel).
+        quickEyeLabel = label("", 15);
+        card.addView(quickEyeLabel);
+        quickEyeBar = new SeekBar(this);
+        quickEyeBar.setMax(100);
+        quickEyeBar.setProgress(eyeStrength);
+        quickEyeBar.setOnSeekBarChangeListener(new SimpleSeek() {
+            @Override public void onProgressChanged(
+                    SeekBar sb, int prog, boolean fromUser) {
+                if (!fromUser) return;
+                eyeStrength = EyeCare.clampStrength(prog);
+                eyeCareEnabled = true;
+                saveSettings();
+                applyEyeCare();
+                scheduleEyeCareCheck();
+                refreshQuickEyeLabel();
+            }
+        });
+        card.addView(quickEyeBar);
+
+        // TTS speed options (Kang 2027-01-01): remembered,
+        // applied from the next spoken chunk.
+        card.addView(label("朗讀速度", 15));
+        quickTtsRateBtns = new Button[
+                ReaderExtras.TTS_RATES.length];
+        for (int i = 0; i < quickTtsRateBtns.length; i++) {
+            final int idx = i;
+            Button b = bigButton("");
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setPadding(dp(2), dp(4), dp(2), dp(4));
+            fitSingleLine(b, 14);
+            b.setOnClickListener(v -> applyTtsRate(idx));
+            quickTtsRateBtns[i] = b;
+        }
+        card.addView(row(quickTtsRateBtns));
+
         quickNote = label("點小視窗外任意處關閉。", 13);
         card.addView(quickNote);
 
@@ -6362,6 +6456,29 @@ public class MainActivity extends Activity {
         saveSettings();
     }
 
+    /** Eye-care slider label/state in the quick panel.
+     *  E-ink: greyed, front light is the tool there.
+     *  Image pages: greyed, eye care never tints images.
+     *  Night dark active: slider still sets the daytime
+     *  strength, label says so instead of looking broken. */
+    private void refreshQuickEyeLabel() {
+        if (quickEyeLabel == null || quickEyeBar == null) return;
+        boolean eink = isEinkDevice();
+        boolean paged = isPagedImage();
+        boolean usable = !eink && !paged;
+        quickEyeBar.setEnabled(usable);
+        if (quickEyeBar.getProgress() != eyeStrength)
+            quickEyeBar.setProgress(eyeStrength);
+        String suffix = eink ? "（墨水屏請用前光）"
+                : paged ? "（圖片頁不適用）"
+                : !eyeCareEnabled ? "（拖動即開啟）"
+                : eyeNightNow() ? "（夜間深色中）" : "";
+        quickEyeLabel.setText("護眼強度：" + eyeStrength
+                + "（左輕右強）" + suffix);
+        quickEyeLabel.setTextColor(
+                usable ? Color.BLACK : Color.GRAY);
+    }
+
     /** Syncs quick-panel controls with current state; greys out what
      *  does not apply to comics / PDF original (images). */
     private void refreshQuickPanel() {
@@ -6396,6 +6513,16 @@ public class MainActivity extends Activity {
                 quickTtsBtn.setTextColor(Color.GRAY);
             else quickTtsBtn.setTextColor(Color.BLACK);
         }
+        refreshQuickEyeLabel();
+        if (quickTtsRateBtns != null)
+            for (int i = 0; i < quickTtsRateBtns.length; i++) {
+                styleQuickOptionButton(quickTtsRateBtns[i],
+                        ttsRateIndex == i,
+                        ReaderExtras.TTS_RATE_LABELS[i]);
+                quickTtsRateBtns[i].setEnabled(!paged);
+                if (paged)
+                    quickTtsRateBtns[i].setTextColor(Color.GRAY);
+            }
         quickNote.setText(paged
                 ? "目前是" + (isComic() ? "漫畫" : "PDF 原版")
                         + "（圖片），字體/直橫排/簡轉繁不適用，"
@@ -6528,6 +6655,7 @@ public class MainActivity extends Activity {
     private void stopReaderTimers() {
         readerTimerHandler.removeCallbacks(autoTurnTask);
         readerTimerHandler.removeCallbacks(sleepTask);
+        readerTimerHandler.removeCallbacks(eyeCareTask);
         sleepDeadlineAt = 0;
         sleepRemainingMs = 0;
     }
@@ -7830,7 +7958,11 @@ public class MainActivity extends Activity {
         String shown = displayText(currentRawText);
         int start = textView != null
                 ? textView.getCurrentOffset() : currentBook.offset;
-        ttsChunks = ReaderExtras.ttsChunks(shown, start, 400);
+        // 150-char chunks: a 400-char chunk runs over a
+        // minute, so a speed change waiting for the next
+        // chunk sounded like no change at all (Kang
+        // 2027-01-01).
+        ttsChunks = ReaderExtras.ttsChunks(shown, start, 150);
         if (ttsChunks.isEmpty()) {
             toast("這一頁之後沒有可朗讀的文字");
             return;
@@ -7861,23 +7993,62 @@ public class MainActivity extends Activity {
                         @Override public void onStart(String id) {}
                         @Override public void onDone(String id) {
                             runOnUiThread(() -> {
-                                if (!ttsSpeaking) return;
+                                if (!ttsSpeaking
+                                        || !id.equals(
+                                            ttsCurrentUtteranceId))
+                                    return;
                                 ttsChunkIndex++;
                                 speakNextChunk();
                             });
                         }
                         @Override public void onError(String id) {
                             runOnUiThread(() -> {
-                                if (!ttsSpeaking) return;
+                                if (!ttsSpeaking
+                                        || !id.equals(
+                                            ttsCurrentUtteranceId))
+                                    return;
                                 ttsChunkIndex++;
                                 speakNextChunk();
                             });
+                        }
+                        @Override public void onStop(
+                                String id, boolean interrupted) {
+                            // Flushed by a speed-change restart
+                            // or stopTts; the new utterance (or
+                            // the stop) already owns the state.
                         }
                     });
             ttsReady = true;
             if (ttsBook == currentBook && inReader)
                 startSpeakingChunks();
         });
+    }
+
+    /** Sets TTS speed. While speaking, the current chunk
+     *  restarts at once at the new speed: setSpeechRate
+     *  only affects later utterances, and waiting for the
+     *  next chunk made the change inaudible (Kang
+     *  2027-01-01). The flushed utterance's callbacks are
+     *  ignored via ttsCurrentUtteranceId. */
+    private void applyTtsRate(int idx) {
+        ttsRateIndex = ReaderExtras.clampTtsRateIndex(idx);
+        saveSettings();
+        int r = TextToSpeech.SUCCESS;
+        if (tts != null && ttsReady)
+            r = tts.setSpeechRate(
+                    ReaderExtras.ttsRate(ttsRateIndex));
+        refreshQuickPanel();
+        if (r == TextToSpeech.ERROR) {
+            toast("這台語音引擎不支援調整朗讀速度");
+            return;
+        }
+        boolean restart = ttsSpeaking && tts != null && ttsReady
+                && ttsChunks != null
+                && ttsChunkIndex < ttsChunks.size();
+        if (restart) speakNextChunk();
+        toast("朗讀速度 "
+                + ReaderExtras.TTS_RATE_LABELS[ttsRateIndex]
+                + (restart ? "（這段重新唸）" : ""));
     }
 
     private void startSpeakingChunks() {
@@ -7910,8 +8081,11 @@ public class MainActivity extends Activity {
             store.upsert(currentBook);
             updateFooter();
         }
+        tts.setSpeechRate(ReaderExtras.ttsRate(ttsRateIndex));
+        ttsCurrentUtteranceId =
+                "habao-" + ttsChunkIndex + "-" + (++ttsUtteranceSeq);
         tts.speak(c.text, TextToSpeech.QUEUE_FLUSH, null,
-                "habao-" + ttsChunkIndex);
+                ttsCurrentUtteranceId);
     }
 
     private void stopTts(boolean shutdown) {
@@ -8881,6 +9055,69 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
+    // ---------- eye care (tablet / phone) ----------
+    /** Known e-ink reader by make/model only (never refresh
+     *  rate: ordinary 60 Hz phones/tablets are not e-ink).
+     *  Eye care is not applied there at all, so enabling it
+     *  cannot add ghosting or slow page turns. */
+    private boolean isEinkDevice() {
+        return ShelfGridBatch.isEinkMake(
+                android.os.Build.MANUFACTURER,
+                android.os.Build.BRAND,
+                android.os.Build.MODEL,
+                android.os.Build.DEVICE,
+                android.os.Build.PRODUCT);
+    }
+
+    private boolean eyeNightNow() {
+        int hour = java.util.Calendar.getInstance()
+                .get(java.util.Calendar.HOUR_OF_DAY);
+        return EyeCare.isNight(eyeNightMode, hour,
+                eyeNightStart, eyeNightEnd);
+    }
+
+    /**
+     * Apply eye-care colours to the text reading page and
+     * its bottom bar only. Shelf and settings stay plain;
+     * comic / PDF-original image pages stay plain so images
+     * never change colour; known e-ink devices stay plain.
+     * Colours never repaginate, so progress is untouched.
+     */
+    private void applyEyeCare() {
+        boolean active = eyeCareEnabled && !isEinkDevice()
+                && !isPagedImage();
+        boolean night = active && eyeNightNow();
+        int bg = EyeCare.bgArgb(active, eyeStrength, night);
+        int fg = EyeCare.textArgb(active, eyeStrength, night);
+        if (textView != null)
+            textView.setEyeColors(bg, fg, night,
+                    active && !night);
+        if (readerRoot != null)
+            readerRoot.setBackgroundColor(bg);
+        if (bottomBar != null)
+            bottomBar.setBackgroundColor(bg);
+        if (footer != null)
+            footer.setTextColor(active ? fg : Color.DKGRAY);
+        if (progressBar != null) {
+            progressBar.setProgressTintList(
+                    ColorStateList.valueOf(fg));
+            progressBar.setThumbTintList(
+                    ColorStateList.valueOf(fg));
+        }
+    }
+
+    /** Wake at the next auto-night boundary to flip colours;
+     *  no polling, nothing scheduled when auto is unused. */
+    private void scheduleEyeCareCheck() {
+        readerTimerHandler.removeCallbacks(eyeCareTask);
+        if (!eyeCareEnabled || isEinkDevice()
+                || eyeNightMode != EyeCare.NIGHT_AUTO) return;
+        long delay = EyeCare.msUntilNextBoundary(
+                java.util.Calendar.getInstance(),
+                eyeNightStart, eyeNightEnd) + 1000L;
+        readerTimerHandler.postDelayed(eyeCareTask, delay);
+    }
+
     // ---------- settings panel ----------
     /** Dashed divider between settings sections (v1.4): thick black dashes,
      *  clearly visible on e-ink, no animation. */
@@ -9370,7 +9607,10 @@ public class MainActivity extends Activity {
         // warm row above cold row, sun=warm / moon=cold, aligned
         // fixed-width labels, small ON/OFF toggles on the same row
         // as each slider; sync-adjust row directly under the title.
-        addSectionHeader(root, "【二、前光（暖光／冷光）】", false);
+        addSectionHeader(root, "【二、前光（暖光／冷光）與護眼】", false);
+        addSubHeader(root, "前光（墨水屏用）");
+        root.addView(label("墨水屏看書調整這裡："
+                + "冷光、暖光的亮度與冷暖。", 14));
         final MiniToggle syncToggle = new MiniToggle(lightSyncAdjust);
         LinearLayout syncRow = new LinearLayout(this);
         syncRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -9570,6 +9810,155 @@ public class MainActivity extends Activity {
         });
         root.addView(diagBtn);
         root.addView(frontLightDiagView);
+
+        // Eye care (v2.4 vc77, Kang): warm paper page +
+        // optional night dark page for tablet/phone text
+        // reading. E-ink needs none of it and never gets it
+        // applied (make/model gate in applyEyeCare).
+        addSubHeader(root, "護眼模式（平板／手機適用）");
+        final boolean eyeEink = isEinkDevice();
+        root.addView(label("平板／手機看書調整這裡："
+                + "螢幕本身會發光，護眼讓文字頁變暖色、"
+                + "減少藍光與刺眼。墨水屏本身不發光，"
+                + "請用上面的前光調整，護眼開啟也不會套用。"
+                + "漫畫與 PDF 原版是圖片，不套用以免變色，"
+                + "書櫃與設定頁也不套用。"
+                + (eyeEink
+                        ? "\n這台是墨水屏，請用上面的前光調整。"
+                        : ""), 14));
+        final Button eyeOnBtn = bigButton("");
+        final Button eyeOffBtn = bigButton("");
+        final TextView eyeStrengthLabel = label("", 15);
+        final SeekBar eyeStrengthBar = new SeekBar(this);
+        final TextView eyePreview = new TextView(this);
+        final Button[] eyeNightBtns = {
+                bigButton(""), bigButton(""), bigButton("")};
+        final String[] eyeNightLabels = {
+                "夜間不用", "夜間現在用", "夜間依時間"};
+        final TextView eyeStartLabel = label("", 15);
+        final TextView eyeEndLabel = label("", 15);
+        final SeekBar eyeStartBar = new SeekBar(this);
+        final SeekBar eyeEndBar = new SeekBar(this);
+        eyePreview.setText("夜色漸深，他推開書房的門，"
+                + "桌上的燈還亮著。窗外雨聲細細，"
+                + "像有人在遠處輕輕敲著玻璃。");
+        eyePreview.setTextSize(16);
+        eyePreview.setLineSpacing(0, 1.5f);
+        eyePreview.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final Runnable refreshEye = () -> {
+            styleOptionButton(eyeOnBtn, eyeCareEnabled, "開啟");
+            styleOptionButton(eyeOffBtn, !eyeCareEnabled, "關閉");
+            eyeStrengthLabel.setText("暖色強度："
+                    + eyeStrength + "（左輕右強）");
+            for (int i = 0; i < eyeNightBtns.length; i++)
+                styleOptionButton(eyeNightBtns[i],
+                        eyeNightMode == i, eyeNightLabels[i]);
+            eyeStartLabel.setText("夜間開始："
+                    + eyeNightStart + ":00");
+            eyeEndLabel.setText("夜間結束："
+                    + eyeNightEnd + ":00"
+                    + (eyeNightMode == EyeCare.NIGHT_AUTO
+                            && eyeNightStart == eyeNightEnd
+                            ? "（開始與結束相同，夜間不自動開啟）"
+                            : ""));
+            boolean night = eyeCareEnabled && !eyeEink
+                    && eyeNightNow();
+            int bg = EyeCare.bgArgb(eyeCareEnabled && !eyeEink,
+                    eyeStrength, night);
+            int fg = EyeCare.textArgb(
+                    eyeCareEnabled && !eyeEink,
+                    eyeStrength, night);
+            eyePreview.setBackground(PaperTexture.background(
+                    getResources(), bg,
+                    eyeCareEnabled && !eyeEink && !night));
+            eyePreview.setTextColor(fg);
+            boolean controls = eyeCareEnabled && !eyeEink;
+            eyeStrengthBar.setEnabled(controls);
+            eyeStrengthLabel.setTextColor(
+                    controls ? Color.BLACK : Color.GRAY);
+            for (Button b : eyeNightBtns)
+                b.setEnabled(controls);
+            boolean auto = controls
+                    && eyeNightMode == EyeCare.NIGHT_AUTO;
+            eyeStartBar.setEnabled(auto);
+            eyeEndBar.setEnabled(auto);
+            eyeStartLabel.setTextColor(
+                    auto ? Color.BLACK : Color.GRAY);
+            eyeEndLabel.setTextColor(
+                    auto ? Color.BLACK : Color.GRAY);
+        };
+        Runnable eyeChanged = () -> {
+            saveSettings();
+            refreshEye.run();
+            applyEyeCare();
+            scheduleEyeCareCheck();
+        };
+        eyeOnBtn.setOnClickListener(v -> {
+            eyeCareEnabled = true;
+            eyeChanged.run();
+        });
+        eyeOffBtn.setOnClickListener(v -> {
+            eyeCareEnabled = false;
+            eyeChanged.run();
+        });
+        root.addView(row(eyeOnBtn, eyeOffBtn));
+        root.addView(eyeStrengthLabel);
+        eyeStrengthBar.setMax(100);
+        eyeStrengthBar.setProgress(eyeStrength);
+        eyeStrengthBar.setOnSeekBarChangeListener(
+                new SimpleSeek() {
+            @Override public void onProgressChanged(
+                    SeekBar sb, int prog, boolean fromUser) {
+                if (!fromUser) return;
+                eyeStrength = EyeCare.clampStrength(prog);
+                eyeChanged.run();
+            }
+        });
+        root.addView(eyeStrengthBar);
+        LinearLayout.LayoutParams eyePreviewLp =
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+        eyePreviewLp.setMargins(dp(2), dp(4), dp(2), dp(4));
+        root.addView(eyePreview, eyePreviewLp);
+        root.addView(label("夜間深色（關燈看書較不刺眼；"
+                + "依時間預設 22:00 到隔天 07:00）", 15));
+        for (int i = 0; i < eyeNightBtns.length; i++) {
+            final int mode = i;
+            eyeNightBtns[i].setOnClickListener(v -> {
+                eyeNightMode = mode;
+                eyeChanged.run();
+            });
+        }
+        root.addView(row(eyeNightBtns[0], eyeNightBtns[1],
+                eyeNightBtns[2]));
+        root.addView(eyeStartLabel);
+        eyeStartBar.setMax(23);
+        eyeStartBar.setProgress(eyeNightStart);
+        eyeStartBar.setOnSeekBarChangeListener(
+                new SimpleSeek() {
+            @Override public void onProgressChanged(
+                    SeekBar sb, int prog, boolean fromUser) {
+                if (!fromUser) return;
+                eyeNightStart = EyeCare.clampHour(prog);
+                eyeChanged.run();
+            }
+        });
+        root.addView(eyeStartBar);
+        root.addView(eyeEndLabel);
+        eyeEndBar.setMax(23);
+        eyeEndBar.setProgress(eyeNightEnd);
+        eyeEndBar.setOnSeekBarChangeListener(
+                new SimpleSeek() {
+            @Override public void onProgressChanged(
+                    SeekBar sb, int prog, boolean fromUser) {
+                if (!fromUser) return;
+                eyeNightEnd = EyeCare.clampHour(prog);
+                eyeChanged.run();
+            }
+        });
+        root.addView(eyeEndBar);
+        refreshEye.run();
 
         // Section 3: layout direction + tap zones + PDF (merged in v1.4)
         addSectionHeader(root, "【三、排版方向、點擊區域與 PDF 功能】", false);

@@ -99,6 +99,21 @@ check(ReaderExtras.ttsChunks("[[IMG:x.png]]\n\n", 0, 200)
 .isEmpty(), "tts drops marker-only text");
 check(ReaderExtras.cleanForTts("# 標題 *粗體*")
 .equals("標題 粗體"), "tts cleans markdown");
+check(ReaderExtras.TTS_RATES.length == 4
+&& ReaderExtras.ttsRate(0) == 1.0f
+&& ReaderExtras.ttsRate(1) == 1.25f
+&& ReaderExtras.ttsRate(2) == 1.5f
+&& ReaderExtras.ttsRate(3) == 2.0f, "tts rates 1/1.25/1.5/2");
+check(ReaderExtras.clampTtsRateIndex(-3) == 0
+&& ReaderExtras.clampTtsRateIndex(99) == 3,
+"tts rate index clamped");
+check(ReaderExtras.migrateOldTtsRateIndex(0) == 0
+&& ReaderExtras.migrateOldTtsRateIndex(1) == 1
+&& ReaderExtras.migrateOldTtsRateIndex(2) == 1
+&& ReaderExtras.migrateOldTtsRateIndex(3) == 2
+&& ReaderExtras.migrateOldTtsRateIndex(4) == 3
+&& ReaderExtras.migrateOldTtsRateIndex(99) == 3,
+"old 1.15x setting migrates to 1.25x");
 
 // Notes export.
 Annotations.Entry bm = new Annotations.Entry();

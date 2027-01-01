@@ -13,6 +13,31 @@ import java.util.Locale;
 public final class ReaderExtras {
 private ReaderExtras() {}
 
+// ---------- TTS speed (Kang 2027-01-01) ----------
+
+/** Selectable speech rates; index 0 is normal speed. */
+public static final float[] TTS_RATES =
+{1.0f, 1.25f, 1.5f, 2.0f};
+public static final String[] TTS_RATE_LABELS =
+{"1x", "1.25x", "1.5x", "2x"};
+
+public static int clampTtsRateIndex(int i) {
+return Math.max(0, Math.min(TTS_RATES.length - 1, i));
+}
+
+/** Old five-step index (with 1.15x) -> new four-step:
+* 1.15x maps to nearest remaining step, 1.25x. */
+public static int migrateOldTtsRateIndex(int old) {
+if (old <= 0) return 0;
+if (old == 1 || old == 2) return 1;
+if (old == 3) return 2;
+return 3;
+}
+
+public static float ttsRate(int i) {
+return TTS_RATES[clampTtsRateIndex(i)];
+}
+
 // ---------- search ----------
 
 /** Lowercase + drop whitespace, so "One Piece" matches

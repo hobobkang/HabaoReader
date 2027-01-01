@@ -86,6 +86,16 @@ public class PagedTextView extends View {
         invalidate();
     };
 
+    // Eye-care page colours (tablet/phone text pages only;
+    // MainActivity keeps plain white/black on e-ink and for
+    // image pages). Embedded figure bitmaps are drawn
+    // unchanged; only page background, text and highlight
+    // washes follow these colours.
+    private int pageBgArgb = Color.WHITE;
+    private int pageTextArgb = Color.BLACK;
+    private boolean pageNight = false;
+    private boolean pageTexture = false;
+
     private File imageDir;
     private boolean imagesEnabled = false;
     private final Map<String, Float> aspectCache = new HashMap<>();
@@ -98,6 +108,21 @@ public class PagedTextView extends View {
     }
 
     public void setListener(Listener l) { listener = l; }
+
+    /** Eye-care colours for this text page; no repagination,
+     *  colours never change layout or progress. */
+    public void setEyeColors(int bgArgb, int textArgb,
+            boolean night, boolean texture) {
+        if (bgArgb == pageBgArgb && textArgb == pageTextArgb
+                && night == pageNight
+                && texture == pageTexture) return;
+        pageBgArgb = bgArgb;
+        pageTextArgb = textArgb;
+        pageNight = night;
+        pageTexture = texture;
+        setBackgroundColor(bgArgb);
+        invalidate();
+    }
 
     /** Highlights for the open book (live entries only). */
     public void setHighlights(List<Annotations.Entry> list) {
@@ -499,11 +524,14 @@ public class PagedTextView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        canvas.drawColor(Color.WHITE);
+        canvas.drawColor(pageBgArgb);
+        if (pageTexture)
+            canvas.drawRect(0, 0, getWidth(), getHeight(),
+                    PaperTexture.tilePaint());
         if (text.isEmpty() || pageStarts.isEmpty()) return;
         paint.setTextSize(fontSizePx);
         paint.setLetterSpacing(letterSpacingEm);
-        paint.setColor(Color.BLACK);
+        paint.setColor(pageTextArgb);
         int start = getCurrentOffset();
         if (vertical) drawVertical(canvas, start); else drawHorizontal(canvas, start);
     }
@@ -540,7 +568,7 @@ public class PagedTextView extends View {
             canvas.drawBitmap(bmp, null, dst, imagePaint);
         } else {
             Paint box = new Paint();
-            box.setColor(Color.BLACK);
+            box.setColor(pageTextArgb);
             box.setStyle(Paint.Style.STROKE);
             box.setStrokeWidth(Math.max(2f, fontSizePx * 0.04f));
             canvas.drawRect(dst, box);
@@ -608,20 +636,23 @@ public class PagedTextView extends View {
                         .replace("\n", "");
                 if (selectionOnly) {
                     drawRangeOnLine(canvas, hl, item, s, y,
-                            selStart, selEnd, 0xB3BDE0FE, false);
+                            selStart, selEnd,
+                            EyeCare.washArgb(0xB3BDE0FE, pageNight), false);
                 } else {
                     for (Annotations.Entry e : highlights)
                         drawRangeOnLine(canvas, hl, item, s, y,
                                 e.offset, e.endOffset,
                                 Annotations.STYLE_UNDERLINE.equals(e.style)
                                         ? Annotations.underlineArgb(e.color)
-                                        : Annotations.colorArgb(e.color),
+                                        : EyeCare.washArgb(
+                                                Annotations.colorArgb(e.color),
+                                                pageNight),
                                 Annotations.STYLE_UNDERLINE.equals(e.style));
                 }
             }
             y += item.height;
         }
-        paint.setColor(Color.BLACK);
+        paint.setColor(pageTextArgb);
     }
 
     private void drawRangeOnLine(Canvas canvas, Paint hl, Item item,
@@ -751,7 +782,8 @@ public class PagedTextView extends View {
                     - colW * (colCursor + 0.5f);
             if (selectionOnly) {
                 drawRangeOnColumn(canvas, hl, item, x, topOffset,
-                        charH, colW, selStart, selEnd, 0xB3BDE0FE,
+                        charH, colW, selStart, selEnd,
+                        EyeCare.washArgb(0xB3BDE0FE, pageNight),
                         false);
             } else {
                 for (Annotations.Entry e : highlights)
@@ -759,12 +791,14 @@ public class PagedTextView extends View {
                             charH, colW, e.offset, e.endOffset,
                             Annotations.STYLE_UNDERLINE.equals(e.style)
                                     ? Annotations.underlineArgb(e.color)
-                                    : Annotations.colorArgb(e.color),
+                                    : EyeCare.washArgb(
+                                            Annotations.colorArgb(e.color),
+                                            pageNight),
                             Annotations.STYLE_UNDERLINE.equals(e.style));
             }
             colCursor++;
         }
-        paint.setColor(Color.BLACK);
+        paint.setColor(pageTextArgb);
         paint.setTextAlign(Paint.Align.LEFT);
     }
 
